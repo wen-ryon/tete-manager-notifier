@@ -13,6 +13,7 @@ import (
 	"github.com/wen-ryon/tete-manager-notifier/internal/db"
 	"github.com/wen-ryon/tete-manager-notifier/internal/models"
 	"github.com/wen-ryon/tete-manager-notifier/internal/notifier"
+	"github.com/wen-ryon/tete-manager-notifier/internal/telemetry"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
@@ -39,9 +40,11 @@ type Client struct {
 
 	retryCountDrive  int
 	retryCountCharge int
+
+	telemetry *telemetry.Aggregator
 }
 
-func NewClient(cfg *config.Config) *Client {
+func NewClient(cfg *config.Config, agg *telemetry.Aggregator) *Client {
 	return &Client{
 		cfg:               cfg,
 		lastDriveID:       0,
@@ -51,6 +54,7 @@ func NewClient(cfg *config.Config) *Client {
 		lastBatteryLevel:  0,
 		lastIdealRangeKM:  0,
 		lastState:         "",
+		telemetry:         agg,
 	}
 }
 
@@ -75,6 +79,10 @@ func (c *Client) Connect() error {
 		} else {
 			c.carName = "我的 Tesla"
 		}
+		if c.telemetry != nil {
+			c.telemetry.SetCarName(c.carName)
+			go c.telemetry.BootstrapFromDB()
+		}
 
 		base := fmt.Sprintf("teslamate/cars/%d", c.cfg.CarID)
 		topics := []string{
@@ -87,6 +95,11 @@ func (c *Client) Connect() error {
 			base + "/driver_front_door_open",
 			base + "/locked",
 			base + "/charge_limit_soc",
+		}
+		if c.telemetry != nil {
+			for _, suffix := range telemetry.ExtraMQTTTopics() {
+				topics = append(topics, base+"/"+suffix)
+			}
 		}
 
 		for _, t := range topics {
@@ -126,6 +139,10 @@ func (c *Client) Disconnect() {
 func (c *Client) messageHandler(client mqtt.Client, msg mqtt.Message) {
 	topic := msg.Topic()
 	payload := string(msg.Payload())
+
+	if c.telemetry != nil {
+		c.telemetry.HandleMQTTMessage(topic, payload)
+	}
 
 	// 是否需要触发业务逻辑检查的标记
 	isDrive := false
@@ -235,7 +252,7 @@ func (c *Client) checkChargingCondition() {
 		}
 	}()
 	switch c.lastChargingState {
-	case "Starting":
+	case "Starting", "Charging":
 		c.processChargeStart()
 	case "Stopped", "Complete", "Disconnected":
 		c.processChargeEnd()
@@ -346,7 +363,7 @@ func (c *Client) doChargeNotification(charge *models.Charge) {
 	content := fmt.Sprintf(`时间: %s→%s | 历时: %s
 充入: %.1f kWh | 类型: %s
 表显: %.0f→%.0f km (+%.1f km)
-电量: %.0f→%.0f%% (+%.1f%%)`,
+电量: %.0f→%.0f%% (+%.0f%%)`,
 		charge.StartDate.Local().Format("15:04"), charge.EndDate.Local().Format("15:04"), formatDuration(charge.DurationMin),
 		charge.ChargeEnergyAdded, chargeType,
 		charge.StartIdealRangeKM, charge.EndIdealRangeKM, charge.EndIdealRangeKM-charge.StartIdealRangeKM,
@@ -354,6 +371,10 @@ func (c *Client) doChargeNotification(charge *models.Charge) {
 	)
 
 	title := fmt.Sprintf("🚗 %s 充电%s 🔋", c.carName, getChargeState(c.lastChargingState))
+
+	if c.telemetry != nil {
+		go c.telemetry.RefreshUnitPriceFromDB()
+	}
 
 	go func() {
 		if err := notifier.SendNotification(c.cfg.APIToken, title, content); err != nil {
@@ -457,7 +478,7 @@ func (c *Client) doTripNotification(result *db.DriveWithSOC) {
 	content := fmt.Sprintf(`时间: %s→%s | 历时: %s
 距离: %.1f km | 均速: %.1f km/h
 表显: %.0f→%.0f km (-%.1f km)
-电量: %.0f→%.0f%% (-%.1f%%) 达成率: %.1f%%`,
+电量: %.0f→%.0f%% (-%.0f%%) 达成率: %.1f%%`,
 		drive.StartDate.Local().Format("15:04"), drive.EndDate.Local().Format("15:04"), formatDuration(drive.DurationMin),
 		drive.Distance, avgSpeed,
 		drive.StartIdealRangeKM, drive.EndIdealRangeKM, rangeReduced,

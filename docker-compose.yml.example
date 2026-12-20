@@ -11,6 +11,13 @@ services:
       - MQTT_HOST=mosquitto
       - CAR_ID=1 #车辆ID，默认为1
       - PUSH_DEBOUNCE_SECONDS=5 #推送防抖动初始时间（秒）
+      # 可选：开启实时遥测推送接口（供 RyPlay 等车机仪表盘接入）
+      # - TELEMETRY_ENABLED=true
+      # - TELEMETRY_LISTEN_ADDR=:8080
+      # - TELEMETRY_TOKEN=请替换为高强度随机密钥
+      # - TELEMETRY_PUSH_INTERVAL_MS=250
+    # ports:
+    #   - "127.0.0.1:8080:8080" # 建议通过反向代理提供 HTTPS/WSS
     depends_on:
       - database
       - mosquitto
