@@ -13,10 +13,13 @@ import (
 )
 
 type stubAnchorProvider struct {
-	anchor     *db.ActiveDriveAnchor
-	unitPrice  *float64
-	efficiency *float64
-	trends     []db.DriveTrendSample
+	anchor        *db.ActiveDriveAnchor
+	unitPrice     *float64
+	efficiency    *float64
+	trends        []db.DriveTrendSample
+	lastDrive     *db.CompletedDriveSummary
+	latestCharge  *db.ChargeProcessSummary
+	chargePowers  []float64
 }
 
 func (s stubAnchorProvider) GetActiveDriveAnchor(carID int) (*db.ActiveDriveAnchor, error) {
@@ -33,6 +36,18 @@ func (s stubAnchorProvider) GetCarEfficiencyWhKM(carID int) (*float64, error) {
 
 func (s stubAnchorProvider) GetDriveTrendSamples(driveID uint) ([]db.DriveTrendSample, error) {
 	return s.trends, nil
+}
+
+func (s stubAnchorProvider) GetLastCompletedDrive(carID int) (*db.CompletedDriveSummary, error) {
+	return s.lastDrive, nil
+}
+
+func (s stubAnchorProvider) GetLatestChargeSummary(carID int) (*db.ChargeProcessSummary, error) {
+	return s.latestCharge, nil
+}
+
+func (s stubAnchorProvider) GetChargePowerSeries(chargeID uint) ([]float64, error) {
+	return s.chargePowers, nil
 }
 
 func floatPtr(v float64) *float64 { return &v }
@@ -302,5 +317,84 @@ func TestTelemetryServerAuthSnapshotAndWS(t *testing.T) {
 	}
 	if updated.Realtime.SpeedKMH == nil || *updated.Realtime.SpeedKMH != 88 {
 		t.Fatalf("expected updated speed 88, got %v", updated.Realtime.SpeedKMH)
+	}
+}
+
+func TestAggregatorStandbyLastTripAndCharging(t *testing.T) {
+	base := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	chargeEnd := base.Add(3 * time.Hour)
+	provider := stubAnchorProvider{
+		unitPrice:  floatPtr(0.75),
+		efficiency: floatPtr(134.5),
+		lastDrive: &db.CompletedDriveSummary{
+			DriveID:      77,
+			StartDate:    base,
+			EndDate:      base.Add(30 * time.Minute),
+			DistanceKM:   24.6,
+			StartIdealKM: floatPtr(392),
+			EndIdealKM:   floatPtr(365),
+			StartSOC:     floatPtr(76),
+			EndSOC:       floatPtr(71),
+			MaxSpeedKMH:  floatPtr(108),
+		},
+		trends: []db.DriveTrendSample{
+			{Date: base, SpeedKMH: 50, PowerKW: 20},
+			{Date: base.Add(15 * time.Minute), SpeedKMH: 80, PowerKW: 16},
+			{Date: base.Add(30 * time.Minute), SpeedKMH: 40, PowerKW: -12},
+		},
+		latestCharge: &db.ChargeProcessSummary{
+			ChargeID:        88,
+			StartDate:       base.Add(1 * time.Hour),
+			EndDate:         &chargeEnd,
+			EnergyAddedKWh:  22.5,
+			StartBatteryPct: floatPtr(50),
+			EndBatteryPct:   floatPtr(90),
+			StartIdealKM:    floatPtr(250),
+			EndIdealKM:      floatPtr(450),
+			Cost:            floatPtr(16.88),
+		},
+		chargePowers: []float64{11, 11, 11, 7},
+	}
+
+	now := base.Add(4 * time.Hour)
+	agg := NewAggregator(1, 0, provider)
+	agg.nowFn = func() time.Time { return now }
+	agg.BootstrapFromDB()
+
+	snap := agg.Snapshot()
+	if snap.Trip.Active {
+		t.Fatalf("expected standby last trip to be inactive")
+	}
+	if snap.Trip.DistanceKM != 24.6 || snap.Trip.DurationSec != 1800 {
+		t.Fatalf("unexpected last trip summary: dist=%v dur=%d", snap.Trip.DistanceKM, snap.Trip.DurationSec)
+	}
+	if snap.Trip.EndBatteryLevel == nil || *snap.Trip.EndBatteryLevel != 71 {
+		t.Fatalf("expected last trip end_battery_level 71, got %v", snap.Trip.EndBatteryLevel)
+	}
+	if snap.Charging == nil || snap.Charging.Active || snap.Charging.EnergyAddedKWh != 22.5 || len(snap.Charging.PowerSeries) != 4 {
+		t.Fatalf("unexpected last charge summary: %+v", snap.Charging)
+	}
+
+	// 模拟进入实时充电状态
+	now = now.Add(5 * time.Minute)
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "charging")
+	agg.HandleMQTTMessage("teslamate/cars/1/charging_state", "Charging")
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_power", "11")
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_voltage", "228")
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_actual_current", "16")
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_phases", "3")
+	agg.HandleMQTTMessage("teslamate/cars/1/charge_energy_added", "4.2")
+	agg.HandleMQTTMessage("teslamate/cars/1/charge_limit_soc", "90")
+	agg.HandleMQTTMessage("teslamate/cars/1/time_to_full_charge", "1.5")
+
+	chSnap := agg.Snapshot()
+	if chSnap.Charging == nil || !chSnap.Charging.Active {
+		t.Fatalf("expected active charging snapshot, got %+v", chSnap.Charging)
+	}
+	if chSnap.Charging.ChargerPowerKW == nil || *chSnap.Charging.ChargerPowerKW != 11 {
+		t.Fatalf("expected charger_power_kw 11, got %v", chSnap.Charging.ChargerPowerKW)
+	}
+	if chSnap.Charging.TimeToFullMin == nil || *chSnap.Charging.TimeToFullMin != 90 {
+		t.Fatalf("expected time_to_full_min 90, got %v", chSnap.Charging.TimeToFullMin)
 	}
 }

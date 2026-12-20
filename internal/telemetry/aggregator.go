@@ -25,6 +25,9 @@ type AnchorProvider interface {
 	GetLastChargeUnitPrice(carID int) (*float64, error)
 	GetCarEfficiencyWhKM(carID int) (*float64, error)
 	GetDriveTrendSamples(driveID uint) ([]db.DriveTrendSample, error)
+	GetLastCompletedDrive(carID int) (*db.CompletedDriveSummary, error)
+	GetLatestChargeSummary(carID int) (*db.ChargeProcessSummary, error)
+	GetChargePowerSeries(chargeID uint) ([]float64, error)
 }
 
 // DBAnchorProvider 基于 internal/db 的默认实现
@@ -46,18 +49,53 @@ func (DBAnchorProvider) GetDriveTrendSamples(driveID uint) ([]db.DriveTrendSampl
 	return db.GetDriveTrendSamples(driveID)
 }
 
+func (DBAnchorProvider) GetLastCompletedDrive(carID int) (*db.CompletedDriveSummary, error) {
+	return db.GetLastCompletedDrive(carID)
+}
+
+func (DBAnchorProvider) GetLatestChargeSummary(carID int) (*db.ChargeProcessSummary, error) {
+	return db.GetLatestChargeSummary(carID)
+}
+
+func (DBAnchorProvider) GetChargePowerSeries(chargeID uint) ([]float64, error) {
+	return db.GetChargePowerSeries(chargeID)
+}
+
 // Snapshot 是对外推送与查询的完整实时遥测快照
 type Snapshot struct {
-	ProtocolVersion      int          `json:"protocol_version"`
-	CarID                int          `json:"car_id"`
-	CarName              string       `json:"car_name"`
-	State                string       `json:"state"`
-	UpdatedAtMs          int64        `json:"updated_at_ms"`
-	RatedConsumptionWhKM *float64     `json:"rated_consumption_wh_km,omitempty"`
-	Realtime             RealtimeData `json:"realtime"`
-	Trip                 TripData     `json:"trip"`
-	TPMS                 TPMSData     `json:"tpms"`
-	UnitPrice            *float64     `json:"unit_price,omitempty"`
+	ProtocolVersion      int           `json:"protocol_version"`
+	CarID                int           `json:"car_id"`
+	CarName              string        `json:"car_name"`
+	State                string        `json:"state"`
+	UpdatedAtMs          int64         `json:"updated_at_ms"`
+	RatedConsumptionWhKM *float64      `json:"rated_consumption_wh_km,omitempty"`
+	Realtime             RealtimeData  `json:"realtime"`
+	Trip                 TripData      `json:"trip"`
+	Charging             *ChargingData `json:"charging,omitempty"`
+	TPMS                 TPMSData      `json:"tpms"`
+	UnitPrice            *float64      `json:"unit_price,omitempty"`
+}
+
+// ChargingData 表示当前（或最近一次已完成）的充电会话数据
+type ChargingData struct {
+	Active          bool      `json:"active"`
+	ChargeID        uint      `json:"charge_id,omitempty"`
+	StartedAtMs     int64     `json:"started_at_ms,omitempty"`
+	EndedAtMs       int64     `json:"ended_at_ms,omitempty"`
+	DurationSec     int64     `json:"duration_sec"`
+	ChargerPowerKW  *float64  `json:"charger_power_kw,omitempty"`
+	ChargerVoltageV *float64  `json:"charger_voltage_v,omitempty"`
+	ChargerCurrentA *float64  `json:"charger_current_a,omitempty"`
+	ChargerPhases   *int      `json:"charger_phases,omitempty"`
+	EnergyAddedKWh  float64   `json:"energy_added_kwh"`
+	StartBatteryPct *float64  `json:"start_battery_level,omitempty"`
+	EndBatteryPct   *float64  `json:"end_battery_level,omitempty"`
+	ChargeLimitPct  *float64  `json:"charge_limit_soc,omitempty"`
+	StartRangeKM    *float64  `json:"start_range_km,omitempty"`
+	EndRangeKM      *float64  `json:"end_range_km,omitempty"`
+	TimeToFullMin   *int      `json:"time_to_full_min,omitempty"`
+	EstimatedCost   *float64  `json:"estimated_cost,omitempty"`
+	PowerSeries     []float64 `json:"power_series,omitempty"`
 }
 
 // RealtimeData 表示车辆当前瞬时遥测状态
@@ -97,11 +135,13 @@ type TripData struct {
 	EndedAtMs          int64    `json:"ended_at_ms,omitempty"`
 	DurationSec        int64    `json:"duration_sec"`
 	DistanceKM         float64  `json:"distance_km"`
-	StartOdometerKM    *float64 `json:"start_odometer_km,omitempty"`
-	StartBatteryLevel  *float64 `json:"start_battery_level,omitempty"`
-	BatteryDeltaPct    *float64 `json:"battery_delta_pct,omitempty"`
-	StartRangeKM       *float64 `json:"start_range_km,omitempty"`
-	RangeDeltaKM       *float64 `json:"range_delta_km,omitempty"`
+	StartOdometerKM    *float64  `json:"start_odometer_km,omitempty"`
+	StartBatteryLevel  *float64  `json:"start_battery_level,omitempty"`
+	EndBatteryLevel    *float64  `json:"end_battery_level,omitempty"`
+	BatteryDeltaPct    *float64  `json:"battery_delta_pct,omitempty"`
+	StartRangeKM       *float64  `json:"start_range_km,omitempty"`
+	EndRangeKM         *float64  `json:"end_range_km,omitempty"`
+	RangeDeltaKM       *float64  `json:"range_delta_km,omitempty"`
 	AvgSpeedKMH        float64  `json:"avg_speed_kmh"`
 	MaxSpeedKMH        float64  `json:"max_speed_kmh"`
 	UsedKWh            float64  `json:"used_kwh"`
@@ -132,6 +172,12 @@ func ExtraMQTTTopics() []string {
 		"tpms_pressure_fr",
 		"tpms_pressure_rl",
 		"tpms_pressure_rr",
+		"charger_power",
+		"charger_voltage",
+		"charger_actual_current",
+		"charger_phases",
+		"charge_energy_added",
+		"time_to_full_charge",
 	}
 }
 
@@ -145,9 +191,13 @@ type tripRuntime struct {
 	driveID         uint
 	startedAt       time.Time
 	endedAt         time.Time
+	fixedDistanceKM *float64
 	startOdometerKM *float64
+	endOdometerKM   *float64
 	startBatteryPct *float64
+	endBatteryPct   *float64
 	startRangeKM    *float64
+	endRangeKM      *float64
 	maxSpeedKMH     float64
 	usedKWh         float64
 	recoveredKWh    float64
@@ -157,22 +207,44 @@ type tripRuntime struct {
 	lastSampleAt    time.Time
 }
 
+type chargeRuntime struct {
+	active          bool
+	chargeID        uint
+	startedAt       time.Time
+	endedAt         time.Time
+	chargerPowerKW  *float64
+	chargerVoltageV *float64
+	chargerCurrentA *float64
+	chargerPhases   *int
+	energyAddedKWh  float64
+	startBatteryPct *float64
+	endBatteryPct   *float64
+	chargeLimitPct  *float64
+	startRangeKM    *float64
+	endRangeKM      *float64
+	timeToFullMin   *int
+	dbCost          *float64
+	powerSamples    []float64
+	lastSampleAt    time.Time
+}
+
 // Aggregator 聚合 MQTT 瞬时数据与数据库行程锚点，供 HTTP/WS 推送
 type Aggregator struct {
-	mu              sync.RWMutex
-	carID           int
-	carName         string
-	state           string
-	updatedAt       time.Time
-	realtime        RealtimeData
-	tpms            TPMSData
-	trip            tripRuntime
+	mu                   sync.RWMutex
+	carID                int
+	carName              string
+	state                string
+	updatedAt            time.Time
+	realtime             RealtimeData
+	tpms                 TPMSData
+	trip                 tripRuntime
+	charge               chargeRuntime
 	configUnitPrice      float64
 	dbUnitPrice          *float64
 	ratedConsumptionWhKM *float64
 	provider             AnchorProvider
-	nowFn           func() time.Time
-	onDirty         func()
+	nowFn                func() time.Time
+	onDirty              func()
 }
 
 // NewAggregator 创建实时遥测聚合器
@@ -226,6 +298,157 @@ func (a *Aggregator) BootstrapFromDB() {
 		}
 	}
 	a.SyncActiveDriveFromDB()
+	a.SyncLastCompletedDriveIfEmpty()
+	a.SyncLatestChargeFromDB()
+}
+
+// SyncLastCompletedDriveIfEmpty 若当前无进行中行程且内存中尚无历史行程，则加载最近一次已完成行程供发车前展示
+func (a *Aggregator) SyncLastCompletedDriveIfEmpty() {
+	if a.provider == nil {
+		return
+	}
+	a.mu.RLock()
+	alreadyHasTrip := a.trip.active || !a.trip.startedAt.IsZero()
+	a.mu.RUnlock()
+	if alreadyHasTrip {
+		return
+	}
+
+	last, err := a.provider.GetLastCompletedDrive(a.carID)
+	if err != nil || last == nil || last.StartDate.IsZero() {
+		return
+	}
+	rows, _ := a.provider.GetDriveTrendSamples(last.DriveID)
+	samples := make([]tripSample, 0, len(rows))
+	var usedKWh, recoveredKWh float64
+	for i, r := range rows {
+		samples = append(samples, tripSample{speedKMH: r.SpeedKMH, powerKW: r.PowerKW})
+		if i > 0 && !r.Date.IsZero() && !rows[i-1].Date.IsZero() {
+			dt := r.Date.Sub(rows[i-1].Date)
+			if dt > 0 {
+				if dt > maxPowerIntegrateGap {
+					dt = maxPowerIntegrateGap
+				}
+				hours := dt.Seconds() / 3600.0
+				kw := rows[i-1].PowerKW
+				if kw > 0 {
+					usedKWh += kw * hours
+				} else if kw < 0 {
+					recoveredKWh += (-kw) * hours
+				}
+			}
+		}
+	}
+	compactTripSamples(&samples)
+
+	startRange := last.StartIdealKM
+	if startRange == nil {
+		startRange = last.StartRatedKM
+	}
+	endRange := last.EndIdealKM
+	if endRange == nil {
+		endRange = last.EndRatedKM
+	}
+	var maxSpeed float64
+	if last.MaxSpeedKMH != nil {
+		maxSpeed = *last.MaxSpeedKMH
+	}
+	dist := last.DistanceKM
+
+	a.mu.Lock()
+	if !a.trip.active && a.trip.startedAt.IsZero() {
+		a.trip = tripRuntime{
+			active:          false,
+			driveID:         last.DriveID,
+			startedAt:       last.StartDate,
+			endedAt:         last.EndDate,
+			fixedDistanceKM: &dist,
+			startOdometerKM: cloneFloatPtr(last.StartOdometerKM),
+			endOdometerKM:   cloneFloatPtr(last.EndOdometerKM),
+			startBatteryPct: cloneFloatPtr(last.StartSOC),
+			endBatteryPct:   cloneFloatPtr(last.EndSOC),
+			startRangeKM:    cloneFloatPtr(startRange),
+			endRangeKM:      cloneFloatPtr(endRange),
+			maxSpeedKMH:     maxSpeed,
+			usedKWh:         usedKWh,
+			recoveredKWh:    recoveredKWh,
+			samples:         samples,
+		}
+	}
+	cb := a.onDirty
+	a.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// SyncLatestChargeFromDB 从数据库加载最近一次（进行中或已结束的）充电记录与功率曲线
+func (a *Aggregator) SyncLatestChargeFromDB() {
+	if a.provider == nil {
+		return
+	}
+	summary, err := a.provider.GetLatestChargeSummary(a.carID)
+	if err != nil || summary == nil || summary.StartDate.IsZero() {
+		return
+	}
+	powers, _ := a.provider.GetChargePowerSeries(summary.ChargeID)
+
+	startRange := summary.StartIdealKM
+	if startRange == nil {
+		startRange = summary.StartRatedKM
+	}
+	endRange := summary.EndIdealKM
+	if endRange == nil {
+		endRange = summary.EndRatedKM
+	}
+
+	a.mu.Lock()
+	if !a.charge.active || a.charge.chargeID == 0 || a.charge.chargeID == summary.ChargeID {
+		isActive := summary.EndDate == nil
+		if !a.charge.active && isActive {
+			a.charge = chargeRuntime{active: true}
+		} else if !a.charge.active && !isActive && a.charge.startedAt.IsZero() {
+			a.charge = chargeRuntime{active: false}
+		}
+		if a.charge.chargeID == 0 || a.charge.chargeID == summary.ChargeID || (!a.charge.active && !isActive) {
+			a.charge.chargeID = summary.ChargeID
+			a.charge.startedAt = summary.StartDate
+			if summary.EndDate != nil {
+				a.charge.endedAt = *summary.EndDate
+				a.charge.active = false
+			} else {
+				a.charge.endedAt = time.Time{}
+				a.charge.active = true
+			}
+			if summary.EnergyAddedKWh > a.charge.energyAddedKWh || !isActive {
+				a.charge.energyAddedKWh = summary.EnergyAddedKWh
+			}
+			if summary.StartBatteryPct != nil {
+				a.charge.startBatteryPct = cloneFloatPtr(summary.StartBatteryPct)
+			}
+			if summary.EndBatteryPct != nil {
+				a.charge.endBatteryPct = cloneFloatPtr(summary.EndBatteryPct)
+			}
+			if startRange != nil {
+				a.charge.startRangeKM = cloneFloatPtr(startRange)
+			}
+			if endRange != nil {
+				a.charge.endRangeKM = cloneFloatPtr(endRange)
+			}
+			if summary.Cost != nil {
+				a.charge.dbCost = cloneFloatPtr(summary.Cost)
+			}
+			if len(powers) > 0 && len(a.charge.powerSamples) == 0 {
+				a.charge.powerSamples = append([]float64(nil), powers...)
+				compactFloatSamples(&a.charge.powerSamples)
+			}
+		}
+	}
+	cb := a.onDirty
+	a.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 // SyncActiveDriveFromDB 尝试从数据库对齐当前未结束的行程起点
@@ -331,10 +554,23 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 		}
 		if payload == "driving" {
 			needAsyncAnchor = a.ensureTripActiveLocked(now)
-		} else if a.trip.active && (payload == "online" || payload == "asleep" || payload == "charging" || payload == "suspended" || payload == "offline") {
-			if a.realtime.ShiftState == "" || a.realtime.ShiftState == "P" {
-				a.finishTripLocked(now)
-				changed = true
+			if a.charge.active {
+				a.finishChargeLocked(now)
+			}
+		} else {
+			if a.trip.active && (payload == "online" || payload == "asleep" || payload == "charging" || payload == "suspended" || payload == "offline") {
+				if a.realtime.ShiftState == "" || a.realtime.ShiftState == "P" {
+					a.finishTripLocked(now)
+					changed = true
+				}
+			}
+			if payload == "charging" {
+				a.ensureChargeActiveLocked(now)
+			} else if a.charge.active && (payload == "online" || payload == "asleep" || payload == "suspended" || payload == "offline") {
+				if !strings.EqualFold(a.realtime.ChargingState, "Charging") {
+					a.finishChargeLocked(now)
+					changed = true
+				}
 			}
 		}
 
@@ -448,6 +684,69 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 	case "charging_state":
 		if a.realtime.ChargingState != payload {
 			a.realtime.ChargingState = payload
+			changed = true
+		}
+		if strings.EqualFold(payload, "Charging") {
+			a.ensureChargeActiveLocked(now)
+		} else if a.charge.active && (strings.EqualFold(payload, "Complete") || strings.EqualFold(payload, "Disconnected") || strings.EqualFold(payload, "Stopped")) {
+			a.finishChargeLocked(now)
+			changed = true
+		}
+
+	case "charger_power":
+		if v, ok := parseOptionalFloat(payload); ok {
+			a.charge.chargerPowerKW = v
+			if a.charge.active && v != nil {
+				a.recordChargeSampleLocked(now, *v)
+			}
+			changed = true
+		}
+
+	case "charger_voltage":
+		if v, ok := parseOptionalFloat(payload); ok {
+			a.charge.chargerVoltageV = v
+			changed = true
+		}
+
+	case "charger_actual_current":
+		if v, ok := parseOptionalFloat(payload); ok {
+			a.charge.chargerCurrentA = v
+			changed = true
+		}
+
+	case "charger_phases":
+		if v, ok := parseOptionalFloat(payload); ok {
+			if v != nil {
+				ph := int(math.Round(*v))
+				a.charge.chargerPhases = &ph
+			} else {
+				a.charge.chargerPhases = nil
+			}
+			changed = true
+		}
+
+	case "charge_energy_added":
+		if v, ok := parseOptionalFloat(payload); ok {
+			if v != nil && *v >= 0 {
+				a.charge.energyAddedKWh = *v
+			}
+			changed = true
+		}
+
+	case "charge_limit_soc":
+		if v, ok := parseOptionalFloat(payload); ok {
+			a.charge.chargeLimitPct = v
+			changed = true
+		}
+
+	case "time_to_full_charge":
+		if v, ok := parseOptionalFloat(payload); ok {
+			if v != nil && *v >= 0 {
+				mins := int(math.Round(*v * 60.0))
+				a.charge.timeToFullMin = &mins
+			} else {
+				a.charge.timeToFullMin = nil
+			}
 			changed = true
 		}
 
@@ -570,6 +869,7 @@ func (a *Aggregator) Snapshot() Snapshot {
 		},
 		UnitPrice: cloneFloatPtr(unitPrice),
 		Trip:      a.buildTripSnapshotLocked(now, unitPrice),
+		Charging:  a.buildChargingSnapshotLocked(now, unitPrice),
 	}
 	return snap
 }
@@ -613,6 +913,59 @@ func (a *Aggregator) finishTripLocked(now time.Time) {
 	a.integratePowerLocked(now)
 	a.trip.active = false
 	a.trip.endedAt = now
+	if a.realtime.OdometerKM != nil {
+		a.trip.endOdometerKM = cloneFloatPtr(a.realtime.OdometerKM)
+	}
+	if soc := a.currentSOCLocked(); soc != nil {
+		a.trip.endBatteryPct = cloneFloatPtr(soc)
+	}
+	if rng := a.currentRangeLocked(); rng != nil {
+		a.trip.endRangeKM = cloneFloatPtr(rng)
+	}
+}
+
+func (a *Aggregator) ensureChargeActiveLocked(now time.Time) {
+	if a.charge.active {
+		return
+	}
+	startSOC := a.currentSOCLocked()
+	startRange := a.currentRangeLocked()
+	a.charge = chargeRuntime{
+		active:          true,
+		startedAt:       now,
+		chargerPowerKW:  cloneFloatPtr(a.charge.chargerPowerKW),
+		chargerVoltageV: cloneFloatPtr(a.charge.chargerVoltageV),
+		chargerCurrentA: cloneFloatPtr(a.charge.chargerCurrentA),
+		chargerPhases:   cloneIntPtr(a.charge.chargerPhases),
+		chargeLimitPct:  cloneFloatPtr(a.charge.chargeLimitPct),
+		timeToFullMin:   cloneIntPtr(a.charge.timeToFullMin),
+		startBatteryPct: cloneFloatPtr(startSOC),
+		startRangeKM:    cloneFloatPtr(startRange),
+	}
+}
+
+func (a *Aggregator) finishChargeLocked(now time.Time) {
+	if !a.charge.active {
+		return
+	}
+	a.charge.active = false
+	a.charge.endedAt = now
+	if soc := a.currentSOCLocked(); soc != nil {
+		a.charge.endBatteryPct = cloneFloatPtr(soc)
+	}
+	if rng := a.currentRangeLocked(); rng != nil {
+		a.charge.endRangeKM = cloneFloatPtr(rng)
+	}
+}
+
+func (a *Aggregator) recordChargeSampleLocked(now time.Time, kw float64) {
+	if len(a.charge.powerSamples) > 0 && !a.charge.lastSampleAt.IsZero() && now.Sub(a.charge.lastSampleAt) < trendSampleInterval {
+		a.charge.powerSamples[len(a.charge.powerSamples)-1] = kw
+		return
+	}
+	a.charge.powerSamples = append(a.charge.powerSamples, kw)
+	a.charge.lastSampleAt = now
+	compactFloatSamples(&a.charge.powerSamples)
 }
 
 func (a *Aggregator) integratePowerLocked(now time.Time) {
@@ -651,10 +1004,18 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 	}
 
 	var distanceKM float64
-	if a.trip.startOdometerKM != nil && a.realtime.OdometerKM != nil {
-		diff := *a.realtime.OdometerKM - *a.trip.startOdometerKM
-		if diff > 0 {
-			distanceKM = roundTo(diff, 2)
+	if !a.trip.active && a.trip.fixedDistanceKM != nil && *a.trip.fixedDistanceKM > 0 {
+		distanceKM = roundTo(*a.trip.fixedDistanceKM, 2)
+	} else {
+		endOdo := a.realtime.OdometerKM
+		if !a.trip.active && a.trip.endOdometerKM != nil {
+			endOdo = a.trip.endOdometerKM
+		}
+		if a.trip.startOdometerKM != nil && endOdo != nil {
+			diff := *endOdo - *a.trip.startOdometerKM
+			if diff > 0 {
+				distanceKM = roundTo(diff, 2)
+			}
 		}
 	}
 
@@ -705,21 +1066,35 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 		td.EndedAtMs = a.trip.endedAt.UnixMilli()
 	}
 
-	if curSOC := a.currentSOCLocked(); a.trip.startBatteryPct != nil && curSOC != nil {
-		delta := roundTo(*curSOC-*a.trip.startBatteryPct, 1)
+	endSOC := a.currentSOCLocked()
+	if !a.trip.active && a.trip.endBatteryPct != nil {
+		endSOC = a.trip.endBatteryPct
+	}
+	td.EndBatteryLevel = cloneFloatPtr(endSOC)
+	if a.trip.startBatteryPct != nil && endSOC != nil {
+		delta := roundTo(*endSOC-*a.trip.startBatteryPct, 1)
 		td.BatteryDeltaPct = &delta
 	}
 
-	curRange := a.currentRangeLocked()
-	if a.trip.startRangeKM != nil && curRange != nil {
-		delta := roundTo(*curRange-*a.trip.startRangeKM, 1)
+	endRange := a.currentRangeLocked()
+	if !a.trip.active && a.trip.endRangeKM != nil {
+		endRange = a.trip.endRangeKM
+	}
+	td.EndRangeKM = cloneFloatPtr(endRange)
+	if a.trip.startRangeKM != nil && endRange != nil {
+		delta := roundTo(*endRange-*a.trip.startRangeKM, 1)
 		td.RangeDeltaKM = &delta
-		consumedRange := *a.trip.startRangeKM - *curRange
+		consumedRange := *a.trip.startRangeKM - *endRange
 		if consumedRange >= 0.2 && distanceKM >= 0.2 {
 			eff := roundTo((distanceKM/consumedRange)*100.0, 1)
 			td.RangeEfficiencyPct = &eff
-			if *curRange > 0 && eff > 0 {
-				reachable := roundTo(*curRange*(eff/100.0), 1)
+			// 预估可达里程优先使用当前实车剩余续航（若无则使用该次行程结束续航）
+			liveRange := a.currentRangeLocked()
+			if liveRange == nil {
+				liveRange = endRange
+			}
+			if liveRange != nil && *liveRange > 0 && eff > 0 {
+				reachable := roundTo(*liveRange*(eff/100.0), 1)
 				td.ActualReachableKM = &reachable
 			}
 		}
@@ -742,6 +1117,119 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 	}
 
 	return td
+}
+
+func (a *Aggregator) buildChargingSnapshotLocked(now time.Time, unitPrice *float64) *ChargingData {
+	if a.charge.startedAt.IsZero() && !a.charge.active {
+		return nil
+	}
+	endRef := now
+	if !a.charge.active && !a.charge.endedAt.IsZero() {
+		endRef = a.charge.endedAt
+	}
+	durationSec := int64(endRef.Sub(a.charge.startedAt).Seconds())
+	if durationSec < 0 {
+		durationSec = 0
+	}
+
+	endSOC := a.currentSOCLocked()
+	if !a.charge.active && a.charge.endBatteryPct != nil {
+		endSOC = a.charge.endBatteryPct
+	}
+	endRange := a.currentRangeLocked()
+	if !a.charge.active && a.charge.endRangeKM != nil {
+		endRange = a.charge.endRangeKM
+	}
+
+	cd := &ChargingData{
+		Active:          a.charge.active,
+		ChargeID:        a.charge.chargeID,
+		StartedAtMs:     a.charge.startedAt.UnixMilli(),
+		DurationSec:     durationSec,
+		ChargerPowerKW:  cloneFloatPtr(a.charge.chargerPowerKW),
+		ChargerVoltageV: cloneFloatPtr(a.charge.chargerVoltageV),
+		ChargerCurrentA: cloneFloatPtr(a.charge.chargerCurrentA),
+		ChargerPhases:   cloneIntPtr(a.charge.chargerPhases),
+		EnergyAddedKWh:  roundTo(a.charge.energyAddedKWh, 2),
+		StartBatteryPct: cloneFloatPtr(a.charge.startBatteryPct),
+		EndBatteryPct:   cloneFloatPtr(endSOC),
+		ChargeLimitPct:  cloneFloatPtr(a.charge.chargeLimitPct),
+		StartRangeKM:    cloneFloatPtr(a.charge.startRangeKM),
+		EndRangeKM:      cloneFloatPtr(endRange),
+		TimeToFullMin:   cloneIntPtr(a.charge.timeToFullMin),
+	}
+	if !a.charge.endedAt.IsZero() {
+		cd.EndedAtMs = a.charge.endedAt.UnixMilli()
+	}
+	if a.charge.dbCost != nil && *a.charge.dbCost > 0 {
+		c := roundTo(*a.charge.dbCost, 2)
+		cd.EstimatedCost = &c
+	} else if unitPrice != nil && *unitPrice > 0 && a.charge.energyAddedKWh > 0 {
+		c := roundTo(a.charge.energyAddedKWh*(*unitPrice), 2)
+		cd.EstimatedCost = &c
+	}
+	if len(a.charge.powerSamples) > 0 {
+		cd.PowerSeries = downsampleFloatSeries(a.charge.powerSamples, maxExportTrendPoints)
+	}
+	return cd
+}
+
+func compactFloatSamples(samples *[]float64) {
+	for len(*samples) > maxRawTrendSamples {
+		src := *samples
+		dst := make([]float64, 0, len(src)/2+1)
+		for i := 0; i < len(src); i += 2 {
+			if i+1 >= len(src) {
+				dst = append(dst, src[i])
+				break
+			}
+			dst = append(dst, (src[i]+src[i+1])/2.0)
+		}
+		*samples = dst
+	}
+}
+
+func downsampleFloatSeries(samples []float64, maxPoints int) []float64 {
+	n := len(samples)
+	if n == 0 || maxPoints <= 0 {
+		return nil
+	}
+	if n <= maxPoints {
+		out := make([]float64, n)
+		for i, v := range samples {
+			out[i] = roundTo(v, 1)
+		}
+		return out
+	}
+	out := make([]float64, maxPoints)
+	for i := 0; i < maxPoints; i++ {
+		if i == maxPoints-1 {
+			out[i] = roundTo(samples[n-1], 1)
+			break
+		}
+		start := (i * n) / maxPoints
+		end := ((i + 1) * n) / maxPoints
+		if end <= start {
+			end = start + 1
+		}
+		if end > n {
+			end = n
+		}
+		var sum float64
+		for j := start; j < end; j++ {
+			sum += samples[j]
+		}
+		out[i] = roundTo(sum/float64(end-start), 1)
+	}
+	return out
+}
+
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
 }
 
 func (a *Aggregator) recordTripSampleLocked(now time.Time) {
