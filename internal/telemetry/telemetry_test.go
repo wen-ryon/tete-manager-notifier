@@ -160,22 +160,13 @@ func TestAggregatorTripLifecycleAndEnergyIntegration(t *testing.T) {
 		t.Fatalf("expected preserved distance 5.0km, got %v", parkedSnap.Trip.DistanceKM)
 	}
 
-	// 宽限期内再次挂 D 应延续原行程
-	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
-	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
-	if !agg.IsTripActive() {
-		t.Fatalf("expected trip to resume within grace window")
-	}
-
-	// 停车超过宽限期后再发车应开启新行程
-	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "P")
-	agg.HandleMQTTMessage("teslamate/cars/1/state", "online")
-	now = now.Add(tripRestartGraceWindow + 10*time.Second)
+	// TeslaMate 已结束行程（state=online & shift=P）后，再次挂 D 应立即开启新行程
+	now = now.Add(5 * time.Second)
 	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
 	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
 	newSnap := agg.Snapshot()
-	if newSnap.Trip.DistanceKM != 0 || newSnap.Trip.DurationSec != 0 {
-		t.Fatalf("expected fresh trip after grace window, got dist=%v dur=%d", newSnap.Trip.DistanceKM, newSnap.Trip.DurationSec)
+	if !newSnap.Trip.Active || newSnap.Trip.DistanceKM != 0 || newSnap.Trip.DurationSec != 0 {
+		t.Fatalf("expected fresh trip after drive end, got active=%v dist=%v dur=%d", newSnap.Trip.Active, newSnap.Trip.DistanceKM, newSnap.Trip.DurationSec)
 	}
 }
 
@@ -396,5 +387,81 @@ func TestAggregatorStandbyLastTripAndCharging(t *testing.T) {
 	}
 	if chSnap.Charging.TimeToFullMin == nil || *chSnap.Charging.TimeToFullMin != 90 {
 		t.Fatalf("expected time_to_full_min 90, got %v", chSnap.Charging.TimeToFullMin)
+	}
+}
+
+func TestAggregatorShiftPStartsNewTripAndRecalibratesAnchor(t *testing.T) {
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	now := base
+	provider := &stubAnchorProvider{
+		anchor: &db.ActiveDriveAnchor{
+			DriveID:         2009,
+			StartDate:       base,
+			StartOdometerKM: floatPtr(71530.67),
+			StartIdealKM:    floatPtr(407.79),
+			StartSOC:        floatPtr(92),
+		},
+	}
+
+	agg := NewAggregator(1, 0.71, provider)
+	agg.nowFn = func() time.Time { return now }
+
+	// 模拟行程启动前内存里残留了旧 MQTT 保留值（430.55 km / 97%）
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "430.55")
+	agg.HandleMQTTMessage("teslamate/cars/1/usable_battery_level", "97")
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "71530.67")
+	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
+
+	// 数据库首条 position 落库后校准起点，应覆盖残留的 430.55 / 97
+	agg.SyncActiveDriveFromDB()
+
+	now = now.Add(10 * time.Minute)
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "71550.67") // +20 km
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "385.79") // -22 km
+	agg.HandleMQTTMessage("teslamate/cars/1/usable_battery_level", "87")
+
+	snap1 := agg.Snapshot()
+	if snap1.Trip.StartRangeKM == nil || *snap1.Trip.StartRangeKM != 407.79 {
+		t.Fatalf("expected DB-calibrated start_range_km 407.79, got %v", snap1.Trip.StartRangeKM)
+	}
+	if snap1.Trip.RangeEfficiencyPct == nil || *snap1.Trip.RangeEfficiencyPct < 90 || *snap1.Trip.RangeEfficiencyPct > 91.5 {
+		t.Fatalf("expected range efficiency ~90.9%%, got %v", snap1.Trip.RangeEfficiencyPct)
+	}
+
+	// 模拟挂 P 档且 TeslaMate 结束行程（state=online, shift=P）
+	now = now.Add(5 * time.Second)
+	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "P")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "online")
+	if agg.Snapshot().Trip.Active {
+		t.Fatalf("expected trip to finish on state=online & shift=P")
+	}
+
+	// 8 秒后再次挂 D 档发车（此前 120s grace window 会误续接旧行程，现在应开启全新行程）
+	now = now.Add(8 * time.Second)
+	provider.anchor = &db.ActiveDriveAnchor{
+		DriveID:         2010,
+		StartDate:       now,
+		StartOdometerKM: floatPtr(71550.67),
+		StartIdealKM:    floatPtr(385.79),
+		StartSOC:        floatPtr(87),
+	}
+	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
+	agg.SyncActiveDriveFromDB()
+
+	now = now.Add(2 * time.Minute)
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "71552.67") // +2 km
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "383.79")
+
+	snap2 := agg.Snapshot()
+	if !snap2.Trip.Active || snap2.Trip.DriveID != 2010 {
+		t.Fatalf("expected new active drive 2010, got active=%v id=%d", snap2.Trip.Active, snap2.Trip.DriveID)
+	}
+	if snap2.Trip.DistanceKM != 2 {
+		t.Fatalf("expected new trip distance 2 km (not accumulated 22 km), got %v", snap2.Trip.DistanceKM)
+	}
+	if snap2.Trip.DurationSec != 120 {
+		t.Fatalf("expected new trip duration 120s, got %d", snap2.Trip.DurationSec)
 	}
 }

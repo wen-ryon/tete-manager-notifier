@@ -11,12 +11,11 @@ import (
 )
 
 const (
-	ProtocolVersion        = 1
-	maxPowerIntegrateGap   = 30 * time.Second
-	tripRestartGraceWindow = 120 * time.Second
-	trendSampleInterval    = 2 * time.Second
-	maxRawTrendSamples     = 4096
-	maxExportTrendPoints   = 72
+	ProtocolVersion      = 1
+	maxPowerIntegrateGap = 30 * time.Second
+	trendSampleInterval  = 2 * time.Second
+	maxRawTrendSamples   = 4096
+	maxExportTrendPoints = 72
 )
 
 // AnchorProvider 抽象数据库查询，方便单元测试与解耦
@@ -463,14 +462,17 @@ func (a *Aggregator) SyncActiveDriveFromDB() {
 
 	a.mu.Lock()
 	now := a.nowFn()
-	// 如果当前没有活跃行程，或数据库返回了同一个/更新的活跃行程，则用数据库起点校准
-	if !a.trip.active || a.trip.driveID == 0 || a.trip.driveID == anchor.DriveID {
-		if !a.trip.active {
-			a.trip = tripRuntime{
-				active:    true,
-				startedAt: anchor.StartDate,
-			}
+	// 如果当前没有活跃行程，或数据库出现了新的 driveID，则重建/校准活跃行程起点
+	isNewDrive := a.trip.active && a.trip.driveID > 0 && anchor.DriveID > 0 && a.trip.driveID != anchor.DriveID
+	if !a.trip.active || isNewDrive {
+		a.trip = tripRuntime{
+			active:      true,
+			startedAt:   anchor.StartDate,
+			lastPowerKW: cloneFloatPtr(a.realtime.PowerKW),
+			lastPowerAt: now,
 		}
+	}
+	if a.trip.driveID == 0 || a.trip.driveID == anchor.DriveID || isNewDrive {
 		a.trip.driveID = anchor.DriveID
 		if !anchor.StartDate.IsZero() {
 			a.trip.startedAt = anchor.StartDate
@@ -497,16 +499,38 @@ func (a *Aggregator) SyncActiveDriveFromDB() {
 
 	if needTrendBackfill {
 		if rows, err := a.provider.GetDriveTrendSamples(anchor.DriveID); err == nil && len(rows) > 0 {
+			var usedKWh, recoveredKWh float64
+			samples := make([]tripSample, 0, len(rows))
+			for i, r := range rows {
+				samples = append(samples, tripSample{
+					speedKMH: r.SpeedKMH,
+					powerKW:  r.PowerKW,
+				})
+				if i > 0 && !r.Date.IsZero() && !rows[i-1].Date.IsZero() {
+					dt := r.Date.Sub(rows[i-1].Date)
+					if dt > 0 {
+						if dt > maxPowerIntegrateGap {
+							dt = maxPowerIntegrateGap
+						}
+						hours := dt.Seconds() / 3600.0
+						kw := rows[i-1].PowerKW
+						if kw > 0 {
+							usedKWh += kw * hours
+						} else if kw < 0 {
+							recoveredKWh += (-kw) * hours
+						}
+					}
+				}
+			}
+			compactTripSamples(&samples)
+
 			a.mu.Lock()
 			if a.trip.active && a.trip.driveID == anchor.DriveID && len(a.trip.samples) == 0 {
-				a.trip.samples = make([]tripSample, 0, len(rows))
-				for _, r := range rows {
-					a.trip.samples = append(a.trip.samples, tripSample{
-						speedKMH: r.SpeedKMH,
-						powerKW:  r.PowerKW,
-					})
+				a.trip.samples = samples
+				if a.trip.usedKWh == 0 && a.trip.recoveredKWh == 0 {
+					a.trip.usedKWh = usedKWh
+					a.trip.recoveredKWh = recoveredKWh
 				}
-				compactTripSamples(&a.trip.samples)
 			}
 			a.mu.Unlock()
 		}
@@ -801,6 +825,9 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 		go func() {
 			time.Sleep(1500 * time.Millisecond)
 			a.SyncActiveDriveFromDB()
+			// TeslaMate 写入首条 position 偶发晚于 1.5s，4s 时再校准一次确保起点锚点完整
+			time.Sleep(2500 * time.Millisecond)
+			a.SyncActiveDriveFromDB()
 		}()
 	}
 
@@ -876,14 +903,6 @@ func (a *Aggregator) Snapshot() Snapshot {
 
 func (a *Aggregator) ensureTripActiveLocked(now time.Time) bool {
 	if a.trip.active {
-		return false
-	}
-	// 短暂挂 P 又立刻切回 D 时（如挪车/等红灯），延续同一段行程
-	if !a.trip.endedAt.IsZero() && now.Sub(a.trip.endedAt) <= tripRestartGraceWindow {
-		a.trip.active = true
-		a.trip.endedAt = time.Time{}
-		a.trip.lastPowerAt = now
-		a.trip.lastPowerKW = cloneFloatPtr(a.realtime.PowerKW)
 		return false
 	}
 
