@@ -1228,11 +1228,14 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 		endRange = a.trip.endRangeKM
 	}
 	td.EndRangeKM = cloneFloatPtr(endRange)
+	var consumedRange float64
+	hasConsumedRange := false
 	if a.trip.startRangeKM != nil && endRange != nil {
 		delta := roundTo(*endRange-*a.trip.startRangeKM, 1)
 		td.RangeDeltaKM = &delta
-		consumedRange := *a.trip.startRangeKM - *endRange
+		consumedRange = *a.trip.startRangeKM - *endRange
 		if consumedRange >= 0.2 && distanceKM >= 0.2 {
+			hasConsumedRange = true
 			eff := roundTo((distanceKM/consumedRange)*100.0, 1)
 			td.RangeEfficiencyPct = &eff
 			// 预估可达里程优先使用当前实车剩余续航（若无则使用该次行程结束续航）
@@ -1251,12 +1254,23 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 		rate := roundTo((recoveredKWh/usedKWh)*100.0, 1)
 		td.RecoveryRatePct = &rate
 	}
-	if distanceKM >= 0.1 && netKWh > 0 {
+	// 平均能耗优先按真实表显掉电折算（表显掉电里程 * 额定能耗 / 实际里程），涵盖空调与热管理功耗，
+	// 并与真实续航达成率严格对应；缺少车型基准能耗或刚起步未形成有效掉电时回退功率积分。
+	realConsumedKWh := 0.0
+	if hasConsumedRange && a.ratedConsumptionWhKM != nil && *a.ratedConsumptionWhKM > 50 {
+		realConsumedKWh = (consumedRange * (*a.ratedConsumptionWhKM)) / 1000.0
+		whPerKM := roundTo((consumedRange*(*a.ratedConsumptionWhKM))/distanceKM, 1)
+		td.AvgConsumptionWhKM = &whPerKM
+	} else if distanceKM >= 0.1 && netKWh > 0 {
 		whPerKM := roundTo((netKWh*1000.0)/distanceKM, 1)
 		td.AvgConsumptionWhKM = &whPerKM
 	}
-	if unitPrice != nil && *unitPrice > 0 && netKWh > 0 {
-		cost := roundTo(netKWh*(*unitPrice), 2)
+	costKWh := netKWh
+	if realConsumedKWh > 0 {
+		costKWh = realConsumedKWh
+	}
+	if unitPrice != nil && *unitPrice > 0 && costKWh > 0 {
+		cost := roundTo(costKWh*(*unitPrice), 2)
 		td.EstimatedCost = &cost
 	}
 	if len(a.trip.samples) > 0 {

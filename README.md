@@ -327,8 +327,8 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
     "recovered_kwh": 0.41,
     "net_kwh": 1.77,
     "recovery_rate_pct": 18.8,
-    "avg_consumption_wh_km": 140.0,
-    "estimated_cost": 1.27,
+    "avg_consumption_wh_km": 134.1,
+    "estimated_cost": 1.22,
     "range_efficiency_pct": 100.3,
     "actual_reachable_km": 313.3,
     "speed_series": [0, 28.5, 52.0, 68.0],
@@ -340,11 +340,15 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
     "started_at_ms": 1766320000000,
     "ended_at_ms": 1766330800000,
     "duration_sec": 10800,
+    "is_fast_charger": false,
     "energy_added_kwh": 28.45,
+    "energy_used_kwh": 30.12,
     "start_battery_level": 35,
     "end_battery_level": 80,
+    "charge_limit_soc": 80,
     "start_range_km": 152.0,
     "end_range_km": 348.0,
+    "charge_unit_price": 0.68,
     "estimated_cost": 20.48,
     "power_series": [7.1, 7.2, 7.2, 6.8, 3.2]
   },
@@ -358,6 +362,36 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 }
 ```
 
+- **响应示例片段（直流快充中 `charging`）**：
+
+```json
+{
+  "active": true,
+  "charge_id": 219,
+  "started_at_ms": 1766370000000,
+  "duration_sec": 620,
+  "is_fast_charger": true,
+  "fast_charger_type": "GBT",
+  "charger_power_kw": 91,
+  "battery_power_kw": 83,
+  "charge_efficiency_pct": 91.2,
+  "charger_voltage_v": 2,
+  "charger_current_a": 0,
+  "energy_added_kwh": 10.64,
+  "energy_used_kwh": 11.42,
+  "start_battery_level": 12,
+  "end_battery_level": 29,
+  "charge_limit_soc": 90,
+  "start_range_km": 51.6,
+  "end_range_km": 130.2,
+  "time_to_full_min": 30,
+  "est_time_to_full_min": 42,
+  "charge_unit_price": 0.55,
+  "estimated_cost": 6.28,
+  "power_series": [40.2, 85.4, 91.0]
+}
+```
+
 ---
 
 ### 接口 3：WebSocket 实时推送
@@ -368,7 +402,7 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 - **推送机制**：
   - **首帧立即推送**：连接建立成功后，服务端立刻发送 1 条完整 `Snapshot` 文本消息（JSON 结构与 `/api/v1/telemetry/snapshot` 完全一致）。
   - **事件节流推送**：车辆 MQTT 数据更新时，按 `TELEMETRY_PUSH_INTERVAL_MS`（默认 250ms）合并节流广播，避免高频刷屏。
-  - **行驶中秒级保活更新**：当 `trip.active == true` 时，即使期间无新 MQTT 消息，每秒也会主动推送一次快照以更新 `trip.duration_sec` 与实时能耗积分。
+  - **行驶/充电中秒级保活更新**：当 `trip.active == true` 或 `charging.active == true` 时，即使期间无新 MQTT 消息，每秒也会主动推送一次快照以更新 `duration_sec` 与实时积分。
   - **心跳保活**：服务端每 `25s` 发送一次 WebSocket `Ping` 控制帧，客户端需在 `60s` 内回复 `Pong`（标准 WebSocket 客户端会自动回复），超时则服务端关闭连接。
   - **背压丢旧保新**：每个连接维护容量为 4 的发送缓冲；网络拥塞时自动丢弃旧帧，始终保证客户端收到最新状态。
 - **客户端上行消息**：无需发送业务消息（服务端单向推送，仅消费控制帧与 `Pong`，单帧读上限 `4096` 字节）。
@@ -439,8 +473,8 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 | `recovered_kwh` | number | kWh | 必填 | 累计动能回收电量（负功率按时间积分，保留 3 位小数） |
 | `net_kwh` | number | kWh | 必填 | 净耗电量（`max(0, used_kwh - recovered_kwh)`，保留 3 位小数） |
 | `recovery_rate_pct` | number | % | 省略 | 回收率（`used_kwh > 0.001` 时输出：`recovered_kwh / used_kwh * 100`，保留 1 位小数） |
-| `avg_consumption_wh_km` | number | Wh/km | 省略 | 平均能耗（`distance_km >= 0.1` 且 `net_kwh > 0` 时输出：`net_kwh * 1000 / distance_km`，保留 1 位小数） |
-| `estimated_cost` | number | 元 | 省略 | 估算电费（`unit_price > 0` 且 `net_kwh > 0` 时输出：`net_kwh * unit_price`，保留 2 位小数） |
+| `avg_consumption_wh_km` | number | Wh/km | 省略 | 平均能耗（优先按真实表显掉电折算：`consumed_range * rated_consumption_wh_km / distance_km`，涵括空调与热管理并与 `range_efficiency_pct` 严格对应；无基准能耗或刚起步时回退 `net_kwh * 1000 / distance_km`，保留 1 位小数） |
+| `estimated_cost` | number | 元 | 省略 | 估算电费（`unit_price > 0` 时优先按表显掉电折算电量计算，回退 `net_kwh * unit_price`，保留 2 位小数） |
 | `range_efficiency_pct` | number | % | 省略 | 续航达成率（消耗表显续航 `>= 0.2 km` 且 `distance_km >= 0.2 km` 时输出：`distance_km / consumed_range * 100`，保留 1 位小数） |
 | `actual_reachable_km` | number | km | 省略 | 预估实际可达里程（`当前剩余续航 * range_efficiency_pct / 100`，保留 1 位小数） |
 | `speed_series` | number[] | km/h | 省略 | 速度趋势曲线（最多 72 个采样点，与 `power_series` 一一对应） |
@@ -490,7 +524,9 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 
 - **功率积分防跳变**：单次功率采样时间间隔上限为 `30s`，避免断流或重连期间长时间按旧功率误积分。
 - **行程起点锚点校准**：进入行驶状态后会在 `1.5s` 和 `4s` 两次异步对齐 Teslamate 数据库中的活跃 `drives` 与首条 `positions` 锚点，避免 MQTT 首包滞后导致续航达成率或起始电量失真；若中途挂入 `P` 档结束行程后重新切入 `D` 档，会自动按新行程重新统计。
-- **电价来源优先级**：当 `TELEMETRY_UNIT_PRICE > 0` 时固定使用配置电价；否则自动从数据库最近一次有效计费的充电记录计算平均单价（`cost / charge_energy_used` 或 `cost / charge_energy_added`），并在每次充电结束后自动刷新。
+- **平均能耗与续航达成率统一口径**：`avg_consumption_wh_km` 与 `trip.estimated_cost` 优先按真实表显掉电折算（`consumed_range * rated_consumption_wh_km / distance_km`），涵盖空调与热管理功耗并与 `range_efficiency_pct` 严格对应；无车型基准能耗或刚起步（`< 0.2 km`）时回退功率积分；`used_kwh` / `recovered_kwh` / `recovery_rate_pct` 保持功率积分以区分驱动输出与动能回收。
+- **直流快充识别与剩余时间估算**：结合 `fast_charger_present`、`fast_charger_type`、`charger_phases` 及电压/电流特征识别快充；直流快充提供 `battery_power_kw` 与 `charge_efficiency_pct`，`est_time_to_full_min` 结合有效电池容量估算与分段降功率曲线积分计算。
+- **电价来源优先级**：行程电价优先使用 `TELEMETRY_UNIT_PRICE`（`> 0`），否则自动取最近一次有效充电平均单价；充电单价 `charge_unit_price` 按「当前地理围栏单价 → `TELEMETRY_UNIT_PRICE` → 最近同类型（快/慢充）有效单价 → 最近任意充电单价」顺序匹配，并在每次充电结束后自动刷新。
 - **趋势降采样**：原始采样每 `2s` 记录一次（内存上限 4096 点并自动压缩），对外导出最多 `72` 点；速度取区间均值，功率取绝对值峰值以完整保留急加速与强动能回收尖峰。
 
 ---

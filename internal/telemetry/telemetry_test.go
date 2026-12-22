@@ -535,3 +535,41 @@ func TestAggregatorDCFastChargingMetricsAndTaperEstimation(t *testing.T) {
 		t.Fatalf("expected tapered est_time_to_full_min in [36,55], got %v", ch.EstTimeToFullMin)
 	}
 }
+
+func TestAggregatorAvgConsumptionMatchesRealRangeDrop(t *testing.T) {
+	now := time.Date(2026, 12, 23, 1, 15, 0, 0, time.UTC)
+	rated := 134.5
+	price := 0.55
+	provider := &stubAnchorProvider{
+		efficiency: &rated,
+		unitPrice:  &price,
+	}
+	agg := NewAggregator(1, 0, provider)
+	agg.nowFn = func() time.Time { return now }
+	agg.BootstrapFromDB()
+
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "10000.0")
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "400.0")
+	agg.HandleMQTTMessage("teslamate/cars/1/power", "10")
+	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
+
+	// 行驶 10 km，驱动功率积分仅约 1.2 kWh（120 Wh/km），但因空调/热管理表显掉电 11.0 km
+	now = now.Add(7*time.Minute + 12*time.Second) // 0.12 h -> 1.2 kWh
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "10010.0")
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "389.0")
+	agg.HandleMQTTMessage("teslamate/cars/1/power", "10")
+
+	snap := agg.Snapshot()
+	if snap.Trip.RangeEfficiencyPct == nil || *snap.Trip.RangeEfficiencyPct != 90.9 {
+		t.Fatalf("expected range_efficiency_pct=90.9, got %v", snap.Trip.RangeEfficiencyPct)
+	}
+	// 11.0 * 134.5 / 10.0 = 147.95 -> 148.0 Wh/km（与 90.9% 达成率严格自洽）
+	if snap.Trip.AvgConsumptionWhKM == nil || *snap.Trip.AvgConsumptionWhKM != 148.0 {
+		t.Fatalf("expected avg_consumption_wh_km=148.0, got %v", snap.Trip.AvgConsumptionWhKM)
+	}
+	// 费用按真实掉电 11.0 * 0.1345 = 1.4795 kWh * 0.55 = 0.81 元
+	if snap.Trip.EstimatedCost == nil || *snap.Trip.EstimatedCost != 0.81 {
+		t.Fatalf("expected estimated_cost=0.81, got %v", snap.Trip.EstimatedCost)
+	}
+}
