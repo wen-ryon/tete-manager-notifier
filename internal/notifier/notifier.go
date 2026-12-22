@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"runtime/debug"
+	"strings"
 )
 
 type Payload struct {
@@ -13,8 +14,12 @@ type Payload struct {
 	Content string `json:"content"`
 }
 
-// SendNotification 发送统一通知
+// SendNotification 发送统一通知（apiEndpoint 为空时静默跳过）
 func SendNotification(apiEndpoint, title, content string) error {
+	apiEndpoint = strings.TrimSpace(apiEndpoint)
+	if apiEndpoint == "" {
+		return nil
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("推送通知 panic: %v\n%s", r, string(debug.Stack()))

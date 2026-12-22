@@ -42,7 +42,7 @@ func Load() *Config {
 	}
 
 	return &Config{
-		APIToken:                os.Getenv("API_TOKEN"),
+		APIToken:                strings.TrimSpace(os.Getenv("API_TOKEN")),
 		DBHost:                  getEnv("DATABASE_HOST", "database"),
 		DBUser:                  getEnv("DATABASE_USER", "teslamate"),
 		DBPass:                  os.Getenv("DATABASE_PASS"),
@@ -61,6 +61,11 @@ func Load() *Config {
 		TelemetryPushIntervalMs: pushIntervalMs,
 		TelemetryUnitPrice:      mustFloat(os.Getenv("TELEMETRY_UNIT_PRICE"), 0),
 	}
+}
+
+// NotifierEnabled 返回是否启用特特管家推送通知（留空 API_TOKEN 时自动关闭）
+func (c *Config) NotifierEnabled() bool {
+	return c != nil && strings.TrimSpace(c.APIToken) != ""
 }
 
 func mustInt(s string, def int) int {

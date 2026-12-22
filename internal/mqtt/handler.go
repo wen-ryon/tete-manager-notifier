@@ -108,10 +108,10 @@ func (c *Client) Connect() error {
 			}
 		}
 
-		// 发送服务启动通知
-		title := "🔔 推送服务通知"
-		content := fmt.Sprintf("🚗 %s 通知推送服务已开启 ✅", c.carName)
-		if c.cfg.APIToken != "" {
+		// 发送服务启动通知（未配置 API_TOKEN 时跳过）
+		if c.cfg.NotifierEnabled() {
+			title := "🔔 推送服务通知"
+			content := fmt.Sprintf("🚗 %s 通知推送服务已开启 ✅", c.carName)
 			go func() {
 				if err := notifier.SendNotification(c.cfg.APIToken, title, content); err != nil {
 					log.Printf("❌ 服务启动通知推送失败: %v", err)
@@ -260,6 +260,9 @@ func (c *Client) checkChargingCondition() {
 }
 
 func (c *Client) checkTripEndCondition() {
+	if !c.cfg.NotifierEnabled() {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -289,6 +292,9 @@ func (c *Client) checkTripEndCondition() {
 
 // 充电开始通知 - 加入了限值显示
 func (c *Client) processChargeStart() {
+	if !c.cfg.NotifierEnabled() {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -316,6 +322,9 @@ func (c *Client) processChargeStart() {
 }
 
 func (c *Client) processChargeEnd() {
+	if !c.cfg.NotifierEnabled() && c.telemetry == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -356,8 +365,18 @@ func (c *Client) processChargeEnd() {
 	c.doChargeNotification(charge)
 }
 
-// 充电结束通知 - 优化类型判断
+// 充电结束通知 - 优化类型判断（纯仪表盘模式仅刷新电价与充电结算，不发推送）
 func (c *Client) doChargeNotification(charge *models.Charge) {
+	if c.telemetry != nil {
+		go func() {
+			c.telemetry.RefreshUnitPriceFromDB()
+			c.telemetry.SyncLatestChargeFromDB()
+		}()
+	}
+	if !c.cfg.NotifierEnabled() {
+		return
+	}
+
 	chargeType := c.getChargeType(charge)
 
 	content := fmt.Sprintf(`时间: %s→%s | 历时: %s
@@ -371,10 +390,6 @@ func (c *Client) doChargeNotification(charge *models.Charge) {
 	)
 
 	title := fmt.Sprintf("🚗 %s 充电%s 🔋", c.carName, getChargeState(c.lastChargingState))
-
-	if c.telemetry != nil {
-		go c.telemetry.RefreshUnitPriceFromDB()
-	}
 
 	go func() {
 		if err := notifier.SendNotification(c.cfg.APIToken, title, content); err != nil {
@@ -466,6 +481,9 @@ func (c *Client) tryWithBackoff(retryCount *int, maxRetries int, baseDelaySec in
 
 // 行程通知内容
 func (c *Client) doTripNotification(result *db.DriveWithSOC) {
+	if !c.cfg.NotifierEnabled() {
+		return
+	}
 	drive := &result.Drive
 	socUsed := result.StartSOC - result.EndSOC
 	rangeReduced := drive.StartIdealRangeKM - drive.EndIdealRangeKM

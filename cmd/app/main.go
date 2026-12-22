@@ -20,7 +20,18 @@ func main() {
 
 	// 初始化日志
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
-	log.Printf("🚀 特特管家通知器启动 | CarID: %d", cfg.CarID)
+	notifierStatus := "已开启"
+	if !cfg.NotifierEnabled() {
+		notifierStatus = "已关闭（未配置 API_TOKEN）"
+	}
+	telemetryStatus := "已关闭"
+	if cfg.TelemetryEnabled {
+		telemetryStatus = "已开启"
+	}
+	log.Printf("🚀 服务启动 | CarID: %d | 特特管家通知: %s | 实时遥测仪表盘: %s", cfg.CarID, notifierStatus, telemetryStatus)
+	if !cfg.NotifierEnabled() && !cfg.TelemetryEnabled {
+		log.Println("⚠️ 推送通知（API_TOKEN）与实时遥测（TELEMETRY_ENABLED）均未启用，服务将仅保持空闲监听")
+	}
 
 	// 初始化数据库
 	if err := db.Init(cfg); err != nil {

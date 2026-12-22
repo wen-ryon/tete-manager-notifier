@@ -53,7 +53,7 @@ services:
     image: wenryon/tete-notifier:latest
     restart: always
     environment:
-      - API_TOKEN= # 特特管家的完整推送 API 地址
+      - API_TOKEN= # 特特管家的完整推送 API 地址（留空或删掉此行即关闭推送通知，仅运行仪表盘）
       - DATABASE_HOST=database # 对应数据库服务名
       - DATABASE_USER=teslamate
       - DATABASE_PASS= # 数据库密码
@@ -77,7 +77,35 @@ services:
   # 如有多辆车，可新增容器并修改 CAR_ID 与映射端口（车友已验证可行）
 ```
 
-> 若暂不需要仪表盘，只保留基础环境变量（不设置 `TELEMETRY_ENABLED` 或设为 `false`）即可，服务不会监听 HTTP 端口，与 `v1.0.x` 完全兼容。
+> **按需组合使用**：
+> - **仅用通知（与 `v1.0.x` 一致）**：填写 `API_TOKEN`，不设置 `TELEMETRY_ENABLED`（或设为 `false`），服务不会监听 HTTP 端口。
+> - **仅用仪表盘（不接特特管家通知）**：**留空或删除 `API_TOKEN`**，将 `TELEMETRY_ENABLED=true` 并设置 `TELEMETRY_TOKEN` 即可；程序会自动关闭全部推送通知，不会发起任何外部推送请求或报错，同时仍保留充电结束后的电价与充电结算自动刷新。
+
+#### 纯仪表盘模式最简配置示例（不接入特特管家通知）
+
+```yaml
+services:
+  tete-notifier-1:
+    image: wenryon/tete-notifier:latest
+    restart: always
+    environment:
+      - DATABASE_HOST=database
+      - DATABASE_USER=teslamate
+      - DATABASE_PASS= # 数据库密码
+      - DATABASE_NAME=teslamate
+      - MQTT_HOST=mosquitto
+      - CAR_ID=1
+      - TELEMETRY_ENABLED=true
+      - TELEMETRY_LISTEN_ADDR=:8080
+      - TELEMETRY_TOKEN=请替换为32位以上高强度随机密钥
+      - TELEMETRY_PUSH_INTERVAL_MS=250
+      - TELEMETRY_UNIT_PRICE=0
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - database
+      - mosquitto
+```
 
 ### 2. 环境变量说明
 
@@ -85,7 +113,7 @@ services:
 
 | 环境变量 | 类型 | 说明 | 必填 | 默认值 |
 | --- | --- | --- | --- | --- |
-| `API_TOKEN` | string | 「特特管家」iOS App 提供的完整推送 API 地址 | 是 | - |
+| `API_TOKEN` | string | 「特特管家」iOS App 提供的完整推送 API 地址（**留空即关闭通知推送，进入纯仪表盘模式**） | 条件必填 | 空 |
 | `DATABASE_HOST` | string | Teslamate PostgreSQL 主机名或容器服务名 | 否 | `database` |
 | `DATABASE_PORT` | int | PostgreSQL 端口 | 否 | `5432` |
 | `DATABASE_USER` | string | 数据库用户名 | 否 | `teslamate` |
@@ -462,6 +490,7 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 
 ## 版本说明
 
+- `v1.1.1` - 支持**纯仪表盘模式**：留空 `API_TOKEN` 时自动静默关闭特特管家推送通知（不刷报错日志、跳过无用行程通知查库），同时保留充电结束电价与结算刷新
 - `v1.1.0` - 新增实时遥测 HTTP 快照与 WebSocket 推送服务（支持 Bearer Token 鉴权、实时能耗/回收/达成率/可达里程/趋势曲线、四轮胎压、充电实时与历史回显、发车前上次行程回显及活跃行程数据库首点锚点校准）
 - `v1.0.2` - 调整了通知中电量变化的格式（`+5.0%` → `+5%`）
 - `v1.0.1` - 移除哨兵通知，新增充电开始通知，调整通知内容样式，优化推送逻辑

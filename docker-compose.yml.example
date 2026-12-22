@@ -3,7 +3,7 @@ services:
     image: wenryon/tete-notifier:latest
     restart: always
     environment:
-      - API_TOKEN= #输入特特管家的完整推送API URL
+      - API_TOKEN= #输入特特管家的完整推送API URL（留空或删除即关闭通知推送，仅使用实时仪表盘）
       - DATABASE_HOST=database
       - DATABASE_USER=teslamate
       - DATABASE_PASS= #输入数据库的用户密码
