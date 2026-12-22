@@ -266,17 +266,20 @@ func GetLastCompletedDrive(carID int) (*CompletedDriveSummary, error) {
 
 // ChargeProcessSummary 表示最近一次（正在进行或已结束的）充电过程摘要
 type ChargeProcessSummary struct {
-	ChargeID        uint       `gorm:"column:id"`
-	StartDate       time.Time  `gorm:"column:start_date"`
-	EndDate         *time.Time `gorm:"column:end_date"`
-	EnergyAddedKWh  float64    `gorm:"column:charge_energy_added"`
-	StartBatteryPct *float64   `gorm:"column:start_battery_level"`
-	EndBatteryPct   *float64   `gorm:"column:end_battery_level"`
-	StartIdealKM    *float64   `gorm:"column:start_ideal_range_km"`
-	EndIdealKM      *float64   `gorm:"column:end_ideal_range_km"`
-	StartRatedKM    *float64   `gorm:"column:start_rated_range_km"`
-	EndRatedKM      *float64   `gorm:"column:end_rated_range_km"`
-	Cost            *float64   `gorm:"column:cost"`
+	ChargeID          uint       `gorm:"column:id"`
+	StartDate         time.Time  `gorm:"column:start_date"`
+	EndDate           *time.Time `gorm:"column:end_date"`
+	EnergyAddedKWh    float64    `gorm:"column:charge_energy_added"`
+	EnergyUsedKWh     float64    `gorm:"column:charge_energy_used"`
+	StartBatteryPct   *float64   `gorm:"column:start_battery_level"`
+	EndBatteryPct     *float64   `gorm:"column:end_battery_level"`
+	StartIdealKM      *float64   `gorm:"column:start_ideal_range_km"`
+	EndIdealKM        *float64   `gorm:"column:end_ideal_range_km"`
+	StartRatedKM      *float64   `gorm:"column:start_rated_range_km"`
+	EndRatedKM        *float64   `gorm:"column:end_rated_range_km"`
+	Cost              *float64   `gorm:"column:cost"`
+	GeofenceUnitPrice *float64   `gorm:"column:geofence_unit_price"`
+	IsFastCharger     *bool      `gorm:"column:is_fast_charger"`
 }
 
 // GetLatestChargeSummary 查询最近一次充电记录（优先返回进行中的，否则返回最近已结束的）
@@ -286,20 +289,24 @@ func GetLatestChargeSummary(carID int) (*ChargeProcessSummary, error) {
 	}
 
 	var row ChargeProcessSummary
-	err := DB.Table("charging_processes").
-		Select(`id,
-				start_date,
-				end_date,
-				COALESCE(charge_energy_added, 0) AS charge_energy_added,
-				start_battery_level,
-				end_battery_level,
-				start_ideal_range_km,
-				end_ideal_range_km,
-				start_rated_range_km,
-				end_rated_range_km,
-				cost`).
-		Where("car_id = ?", carID).
-		Order("id DESC").
+	err := DB.Table("charging_processes cp").
+		Select(`cp.id,
+				cp.start_date,
+				cp.end_date,
+				COALESCE(cp.charge_energy_added, 0) AS charge_energy_added,
+				COALESCE(cp.charge_energy_used, 0) AS charge_energy_used,
+				cp.start_battery_level,
+				cp.end_battery_level,
+				cp.start_ideal_range_km,
+				cp.end_ideal_range_km,
+				cp.start_rated_range_km,
+				cp.end_rated_range_km,
+				cp.cost,
+				CASE WHEN g.billing_type = 'per_kwh' AND g.cost_per_unit > 0 THEN g.cost_per_unit ELSE NULL END AS geofence_unit_price,
+				(SELECT BOOL_OR(COALESCE(c.fast_charger_present, false) OR COALESCE(c.charger_power, 0) >= 25) FROM charges c WHERE c.charging_process_id = cp.id) AS is_fast_charger`).
+		Joins("LEFT JOIN geofences g ON cp.geofence_id = g.id").
+		Where("cp.car_id = ?", carID).
+		Order("cp.id DESC").
 		Limit(1).
 		Take(&row).Error
 	if err != nil {
@@ -337,11 +344,12 @@ func GetLastChargeUnitPrice(carID int) (*float64, error) {
 	type priceRow struct {
 		Cost              *float64 `gorm:"column:cost"`
 		ChargeEnergyAdded float64  `gorm:"column:charge_energy_added"`
+		ChargeEnergyUsed  float64  `gorm:"column:charge_energy_used"`
 	}
 	var row priceRow
 	err := DB.Table("charging_processes").
-		Select("cost, charge_energy_added").
-		Where("car_id = ? AND end_date IS NOT NULL AND cost IS NOT NULL AND cost > 0 AND charge_energy_added > 0", carID).
+		Select("cost, COALESCE(charge_energy_added, 0) AS charge_energy_added, COALESCE(charge_energy_used, 0) AS charge_energy_used").
+		Where("car_id = ? AND end_date IS NOT NULL AND cost IS NOT NULL AND cost > 0 AND (charge_energy_added > 0 OR charge_energy_used > 0)", carID).
 		Order("id DESC").
 		Limit(1).
 		Take(&row).Error
@@ -351,9 +359,51 @@ func GetLastChargeUnitPrice(carID int) (*float64, error) {
 		}
 		return nil, err
 	}
-	if row.Cost == nil || row.ChargeEnergyAdded <= 0 {
+	denom := row.ChargeEnergyUsed
+	if row.ChargeEnergyAdded > denom {
+		denom = row.ChargeEnergyAdded
+	}
+	if row.Cost == nil || denom <= 0 {
 		return nil, nil
 	}
-	unitPrice := *row.Cost / row.ChargeEnergyAdded
+	unitPrice := *row.Cost / denom
+	return &unitPrice, nil
+}
+
+// GetLastChargeUnitPriceByFast 按直流快充/交流慢充分类查询最近一次已计费充电的平均单价（元/kWh）
+func GetLastChargeUnitPriceByFast(carID int, fast bool) (*float64, error) {
+	if DB == nil {
+		return nil, nil
+	}
+	type priceRow struct {
+		Cost              *float64 `gorm:"column:cost"`
+		ChargeEnergyAdded float64  `gorm:"column:charge_energy_added"`
+		ChargeEnergyUsed  float64  `gorm:"column:charge_energy_used"`
+	}
+	fastCond := "EXISTS (SELECT 1 FROM charges c WHERE c.charging_process_id = cp.id AND (COALESCE(c.fast_charger_present, false) = true OR COALESCE(c.charger_power, 0) >= 25))"
+	if !fast {
+		fastCond = "NOT " + fastCond
+	}
+	var row priceRow
+	err := DB.Table("charging_processes cp").
+		Select("cp.cost, COALESCE(cp.charge_energy_added, 0) AS charge_energy_added, COALESCE(cp.charge_energy_used, 0) AS charge_energy_used").
+		Where("cp.car_id = ? AND cp.end_date IS NOT NULL AND cp.cost IS NOT NULL AND cp.cost > 0 AND (cp.charge_energy_added > 0 OR cp.charge_energy_used > 0) AND "+fastCond, carID).
+		Order("cp.id DESC").
+		Limit(1).
+		Take(&row).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	denom := row.ChargeEnergyUsed
+	if row.ChargeEnergyAdded > denom {
+		denom = row.ChargeEnergyAdded
+	}
+	if row.Cost == nil || denom <= 0 {
+		return nil, nil
+	}
+	unitPrice := *row.Cost / denom
 	return &unitPrice, nil
 }

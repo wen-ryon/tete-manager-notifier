@@ -15,6 +15,8 @@ import (
 type stubAnchorProvider struct {
 	anchor        *db.ActiveDriveAnchor
 	unitPrice     *float64
+	acUnitPrice   *float64
+	dcUnitPrice   *float64
 	efficiency    *float64
 	trends        []db.DriveTrendSample
 	lastDrive     *db.CompletedDriveSummary
@@ -28,6 +30,13 @@ func (s stubAnchorProvider) GetActiveDriveAnchor(carID int) (*db.ActiveDriveAnch
 
 func (s stubAnchorProvider) GetLastChargeUnitPrice(carID int) (*float64, error) {
 	return s.unitPrice, nil
+}
+
+func (s stubAnchorProvider) GetLastChargeUnitPriceByFast(carID int, fast bool) (*float64, error) {
+	if fast {
+		return s.dcUnitPrice, nil
+	}
+	return s.acUnitPrice, nil
 }
 
 func (s stubAnchorProvider) GetCarEfficiencyWhKM(carID int) (*float64, error) {
@@ -463,5 +472,66 @@ func TestAggregatorShiftPStartsNewTripAndRecalibratesAnchor(t *testing.T) {
 	}
 	if snap2.Trip.DurationSec != 120 {
 		t.Fatalf("expected new trip duration 120s, got %d", snap2.Trip.DurationSec)
+	}
+}
+
+func TestAggregatorDCFastChargingMetricsAndTaperEstimation(t *testing.T) {
+	now := time.Date(2026, 12, 23, 0, 20, 0, 0, time.UTC)
+	provider := &stubAnchorProvider{
+		unitPrice:   floatPtr(0.71),
+		acUnitPrice: floatPtr(0.55),
+		dcUnitPrice: floatPtr(1.38),
+		efficiency:  floatPtr(134.5),
+	}
+	agg := NewAggregator(1, 0, provider)
+	agg.nowFn = func() time.Time { return now }
+	agg.BootstrapFromDB()
+
+	// 插枪起步瞬间：功率仅 3 kW、电压 2V、电流 0A，应立即识别为直流快充而非交流慢充
+	agg.HandleMQTTMessage("teslamate/cars/1/battery_level", "12")
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "51.6")
+	agg.HandleMQTTMessage("teslamate/cars/1/charge_limit_soc", "90")
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_voltage", "2")
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_actual_current", "0")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "charging")
+	agg.HandleMQTTMessage("teslamate/cars/1/charging_state", "Charging")
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_power", "3")
+
+	startSnap := agg.Snapshot()
+	if startSnap.Charging == nil || startSnap.Charging.IsFastCharger == nil || !*startSnap.Charging.IsFastCharger {
+		t.Fatalf("expected DC fast charger detected at 3kW ramp-up, got %+v", startSnap.Charging)
+	}
+	if !agg.IsChargeActive() {
+		t.Fatalf("expected IsChargeActive() true")
+	}
+
+	// 充至 29%、桩功率 91 kW、入池功率 -83 kW、已充入 10.64 kWh
+	now = now.Add(20 * time.Second)
+	agg.HandleMQTTMessage("teslamate/cars/1/charger_power", "91")
+	now = now.Add(20 * time.Second)
+	agg.HandleMQTTMessage("teslamate/cars/1/power", "-83")
+	agg.HandleMQTTMessage("teslamate/cars/1/battery_level", "29")
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "130.23")
+	agg.HandleMQTTMessage("teslamate/cars/1/charge_energy_added", "10.64")
+	agg.HandleMQTTMessage("teslamate/cars/1/time_to_full_charge", "0.5")
+
+	snap := agg.Snapshot()
+	ch := snap.Charging
+	if ch == nil {
+		t.Fatalf("expected charging snapshot")
+	}
+	if ch.BatteryPowerKW == nil || *ch.BatteryPowerKW != 83 {
+		t.Fatalf("expected battery_power_kw=83, got %v", ch.BatteryPowerKW)
+	}
+	if ch.ChargeEfficiencyPct == nil || *ch.ChargeEfficiencyPct < 90 || *ch.ChargeEfficiencyPct > 92 {
+		t.Fatalf("expected charge_efficiency_pct around 91.2, got %v", ch.ChargeEfficiencyPct)
+	}
+	// 直流快充应优先使用最近直流单价 1.38（而非上次家充/总单价 0.71）
+	if ch.ChargeUnitPrice == nil || *ch.ChargeUnitPrice != 1.38 {
+		t.Fatalf("expected DC unit price 1.38, got %v", ch.ChargeUnitPrice)
+	}
+	// 分段降功率估算（29% -> 90%，91 kW，~62 kWh）应明显大于车机乐观 30 分钟（约 38~50 分钟）
+	if ch.EstTimeToFullMin == nil || *ch.EstTimeToFullMin < 36 || *ch.EstTimeToFullMin > 55 {
+		t.Fatalf("expected tapered est_time_to_full_min in [36,55], got %v", ch.EstTimeToFullMin)
 	}
 }

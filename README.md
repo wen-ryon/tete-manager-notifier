@@ -454,19 +454,26 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 | `charge_id` | uint | - | 省略 | Teslamate 数据库 `charging_processes.id` |
 | `started_at_ms` | int64 | ms | 省略 | 充电开始时间戳 |
 | `ended_at_ms` | int64 | ms | 省略 | 充电结束时间戳（仅已结束充电存在） |
-| `duration_sec` | int64 | s | 必填 | 充电持续时长 |
-| `charger_power_kw` | number | kW | 省略 | 当前充电功率 |
-| `charger_voltage_v` | number | V | 省略 | 当前充电电压 |
-| `charger_current_a` | number | A | 省略 | 当前实际充电电流 |
+| `duration_sec` | int64 | s | 必填 | 充电持续时长（充电中每秒推送更新） |
+| `is_fast_charger` | bool | - | 省略 | 是否直流快充（结合 `fast_charger_present`、`fast_charger_type`、`charger_phases` 与电压/电流特征判断） |
+| `fast_charger_type` | string | - | 省略 | 快充桩类型（如 `Supercharger`、`CCS`、`GBT`） |
+| `charger_power_kw` | number | kW | 省略 | 当前充电桩输出功率 |
+| `battery_power_kw` | number | kW | 省略 | 电池净入功率（取 `realtime.power_kw` 负值绝对值，直流快充下反映扣除加热/空调后的真实入池功率） |
+| `charge_efficiency_pct` | number | % | 省略 | 实时充电效率（`battery_power_kw / charger_power_kw * 100`，上限 100%） |
+| `charger_voltage_v` | number | V | 省略 | 当前交流充电电压（直流快充时车端 OBC 被旁路，通常为 0~2V） |
+| `charger_current_a` | number | A | 省略 | 当前交流实际充电电流（直流快充时通常为 0） |
 | `charger_phases` | int | 相 | 省略 | 充电相数（直流快充时通常为空或 0，交流慢充为 1 或 3） |
-| `energy_added_kwh` | number | kWh | 必填 | 已充入电量（保留 2 位小数） |
+| `energy_added_kwh` | number | kWh | 必填 | 已充入电池电量（保留 2 位小数） |
+| `energy_used_kwh` | number | kWh | 省略 | 桩表输出估算/统计耗电量（含电池加热与损耗，保留 2 位小数） |
 | `start_battery_level` | number | % | 省略 | 充电起始电量 |
 | `end_battery_level` | number | % | 省略 | 当前/结束电量 |
 | `charge_limit_soc` | number | % | 省略 | 设定的充电上限百分比 |
 | `start_range_km` | number | km | 省略 | 充电起始续航 |
 | `end_range_km` | number | km | 省略 | 当前/结束续航 |
-| `time_to_full_min` | int | 分钟 | 省略 | 预计充满剩余分钟数 |
-| `estimated_cost` | number | 元 | 省略 | 充电费用（优先采用 Teslamate 记录的实际 `cost`，否则按 `energy_added_kwh * unit_price` 估算） |
+| `time_to_full_min` | int | 分钟 | 省略 | 车机上报的预计充满剩余分钟数 |
+| `est_time_to_full_min` | int | 分钟 | 省略 | 结合有效电池容量与分段降功率包络曲线估算的剩余充满分钟数 |
+| `charge_unit_price` | number | 元/kWh | 省略 | 本次充电生效单价（优先当前地理围栏单价 → 配置电价 → 最近同类型快/慢充单价 → 最近任意充电单价） |
+| `estimated_cost` | number | 元 | 省略 | 充电费用（优先采用 Teslamate 实际结算 `cost`，否则按 `max(energy_used_kwh, energy_added_kwh) * charge_unit_price` 估算） |
 | `power_series` | number[] | kW | 省略 | 充电功率趋势曲线（最多 72 个采样点） |
 
 #### 5. `tpms`（`TPMSData`）

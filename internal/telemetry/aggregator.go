@@ -22,6 +22,7 @@ const (
 type AnchorProvider interface {
 	GetActiveDriveAnchor(carID int) (*db.ActiveDriveAnchor, error)
 	GetLastChargeUnitPrice(carID int) (*float64, error)
+	GetLastChargeUnitPriceByFast(carID int, fast bool) (*float64, error)
 	GetCarEfficiencyWhKM(carID int) (*float64, error)
 	GetDriveTrendSamples(driveID uint) ([]db.DriveTrendSample, error)
 	GetLastCompletedDrive(carID int) (*db.CompletedDriveSummary, error)
@@ -38,6 +39,10 @@ func (DBAnchorProvider) GetActiveDriveAnchor(carID int) (*db.ActiveDriveAnchor, 
 
 func (DBAnchorProvider) GetLastChargeUnitPrice(carID int) (*float64, error) {
 	return db.GetLastChargeUnitPrice(carID)
+}
+
+func (DBAnchorProvider) GetLastChargeUnitPriceByFast(carID int, fast bool) (*float64, error) {
+	return db.GetLastChargeUnitPriceByFast(carID, fast)
 }
 
 func (DBAnchorProvider) GetCarEfficiencyWhKM(carID int) (*float64, error) {
@@ -77,24 +82,31 @@ type Snapshot struct {
 
 // ChargingData 表示当前（或最近一次已完成）的充电会话数据
 type ChargingData struct {
-	Active          bool      `json:"active"`
-	ChargeID        uint      `json:"charge_id,omitempty"`
-	StartedAtMs     int64     `json:"started_at_ms,omitempty"`
-	EndedAtMs       int64     `json:"ended_at_ms,omitempty"`
-	DurationSec     int64     `json:"duration_sec"`
-	ChargerPowerKW  *float64  `json:"charger_power_kw,omitempty"`
-	ChargerVoltageV *float64  `json:"charger_voltage_v,omitempty"`
-	ChargerCurrentA *float64  `json:"charger_current_a,omitempty"`
-	ChargerPhases   *int      `json:"charger_phases,omitempty"`
-	EnergyAddedKWh  float64   `json:"energy_added_kwh"`
-	StartBatteryPct *float64  `json:"start_battery_level,omitempty"`
-	EndBatteryPct   *float64  `json:"end_battery_level,omitempty"`
-	ChargeLimitPct  *float64  `json:"charge_limit_soc,omitempty"`
-	StartRangeKM    *float64  `json:"start_range_km,omitempty"`
-	EndRangeKM      *float64  `json:"end_range_km,omitempty"`
-	TimeToFullMin   *int      `json:"time_to_full_min,omitempty"`
-	EstimatedCost   *float64  `json:"estimated_cost,omitempty"`
-	PowerSeries     []float64 `json:"power_series,omitempty"`
+	Active              bool      `json:"active"`
+	ChargeID            uint      `json:"charge_id,omitempty"`
+	StartedAtMs         int64     `json:"started_at_ms,omitempty"`
+	EndedAtMs           int64     `json:"ended_at_ms,omitempty"`
+	DurationSec         int64     `json:"duration_sec"`
+	IsFastCharger       *bool     `json:"is_fast_charger,omitempty"`
+	FastChargerType     string    `json:"fast_charger_type,omitempty"`
+	ChargerPowerKW      *float64  `json:"charger_power_kw,omitempty"`
+	BatteryPowerKW      *float64  `json:"battery_power_kw,omitempty"`
+	ChargeEfficiencyPct *float64  `json:"charge_efficiency_pct,omitempty"`
+	ChargerVoltageV     *float64  `json:"charger_voltage_v,omitempty"`
+	ChargerCurrentA     *float64  `json:"charger_current_a,omitempty"`
+	ChargerPhases       *int      `json:"charger_phases,omitempty"`
+	EnergyAddedKWh      float64   `json:"energy_added_kwh"`
+	EnergyUsedKWh       float64   `json:"energy_used_kwh,omitempty"`
+	StartBatteryPct     *float64  `json:"start_battery_level,omitempty"`
+	EndBatteryPct       *float64  `json:"end_battery_level,omitempty"`
+	ChargeLimitPct      *float64  `json:"charge_limit_soc,omitempty"`
+	StartRangeKM        *float64  `json:"start_range_km,omitempty"`
+	EndRangeKM          *float64  `json:"end_range_km,omitempty"`
+	TimeToFullMin       *int      `json:"time_to_full_min,omitempty"`
+	EstTimeToFullMin    *int      `json:"est_time_to_full_min,omitempty"`
+	ChargeUnitPrice     *float64  `json:"charge_unit_price,omitempty"`
+	EstimatedCost       *float64  `json:"estimated_cost,omitempty"`
+	PowerSeries         []float64 `json:"power_series,omitempty"`
 }
 
 // RealtimeData 表示车辆当前瞬时遥测状态
@@ -177,6 +189,8 @@ func ExtraMQTTTopics() []string {
 		"charger_phases",
 		"charge_energy_added",
 		"time_to_full_charge",
+		"fast_charger_present",
+		"fast_charger_type",
 	}
 }
 
@@ -207,24 +221,31 @@ type tripRuntime struct {
 }
 
 type chargeRuntime struct {
-	active          bool
-	chargeID        uint
-	startedAt       time.Time
-	endedAt         time.Time
-	chargerPowerKW  *float64
-	chargerVoltageV *float64
-	chargerCurrentA *float64
-	chargerPhases   *int
-	energyAddedKWh  float64
-	startBatteryPct *float64
-	endBatteryPct   *float64
-	chargeLimitPct  *float64
-	startRangeKM    *float64
-	endRangeKM      *float64
-	timeToFullMin   *int
-	dbCost          *float64
-	powerSamples    []float64
-	lastSampleAt    time.Time
+	active            bool
+	chargeID          uint
+	startedAt         time.Time
+	endedAt           time.Time
+	isFastCharger     *bool
+	fastChargerType   string
+	chargerPowerKW    *float64
+	peakPowerKW       float64
+	lastPowerKW       *float64
+	lastPowerAt       time.Time
+	chargerVoltageV   *float64
+	chargerCurrentA   *float64
+	chargerPhases     *int
+	energyAddedKWh    float64
+	energyUsedKWh     float64
+	startBatteryPct   *float64
+	endBatteryPct     *float64
+	chargeLimitPct    *float64
+	startRangeKM      *float64
+	endRangeKM        *float64
+	timeToFullMin     *int
+	dbCost            *float64
+	geofenceUnitPrice *float64
+	powerSamples      []float64
+	lastSampleAt      time.Time
 }
 
 // Aggregator 聚合 MQTT 瞬时数据与数据库行程锚点，供 HTTP/WS 推送
@@ -240,6 +261,8 @@ type Aggregator struct {
 	charge               chargeRuntime
 	configUnitPrice      float64
 	dbUnitPrice          *float64
+	dbACUnitPrice        *float64
+	dbDCUnitPrice        *float64
 	ratedConsumptionWhKM *float64
 	provider             AnchorProvider
 	nowFn                func() time.Time
@@ -290,15 +313,31 @@ func (a *Aggregator) BootstrapFromDB() {
 		a.mu.Unlock()
 	}
 	if a.configUnitPrice <= 0 {
-		if price, err := a.provider.GetLastChargeUnitPrice(a.carID); err == nil && price != nil && *price > 0 {
-			a.mu.Lock()
-			a.dbUnitPrice = cloneFloatPtr(price)
-			a.mu.Unlock()
-		}
+		a.loadUnitPricesFromDB()
 	}
 	a.SyncActiveDriveFromDB()
 	a.SyncLastCompletedDriveIfEmpty()
 	a.SyncLatestChargeFromDB()
+}
+
+func (a *Aggregator) loadUnitPricesFromDB() {
+	if a.provider == nil {
+		return
+	}
+	overall, _ := a.provider.GetLastChargeUnitPrice(a.carID)
+	acPrice, _ := a.provider.GetLastChargeUnitPriceByFast(a.carID, false)
+	dcPrice, _ := a.provider.GetLastChargeUnitPriceByFast(a.carID, true)
+	a.mu.Lock()
+	if overall != nil && *overall > 0 {
+		a.dbUnitPrice = cloneFloatPtr(overall)
+	}
+	if acPrice != nil && *acPrice > 0 {
+		a.dbACUnitPrice = cloneFloatPtr(acPrice)
+	}
+	if dcPrice != nil && *dcPrice > 0 {
+		a.dbDCUnitPrice = cloneFloatPtr(dcPrice)
+	}
+	a.mu.Unlock()
 }
 
 // SyncLastCompletedDriveIfEmpty 若当前无进行中行程且内存中尚无历史行程，则加载最近一次已完成行程供发车前展示
@@ -422,6 +461,9 @@ func (a *Aggregator) SyncLatestChargeFromDB() {
 			if summary.EnergyAddedKWh > a.charge.energyAddedKWh || !isActive {
 				a.charge.energyAddedKWh = summary.EnergyAddedKWh
 			}
+			if summary.EnergyUsedKWh > a.charge.energyUsedKWh || !isActive {
+				a.charge.energyUsedKWh = summary.EnergyUsedKWh
+			}
 			if summary.StartBatteryPct != nil {
 				a.charge.startBatteryPct = cloneFloatPtr(summary.StartBatteryPct)
 			}
@@ -437,9 +479,20 @@ func (a *Aggregator) SyncLatestChargeFromDB() {
 			if summary.Cost != nil {
 				a.charge.dbCost = cloneFloatPtr(summary.Cost)
 			}
+			if summary.GeofenceUnitPrice != nil && *summary.GeofenceUnitPrice > 0 {
+				a.charge.geofenceUnitPrice = cloneFloatPtr(summary.GeofenceUnitPrice)
+			}
+			if summary.IsFastCharger != nil && a.charge.isFastCharger == nil {
+				a.charge.isFastCharger = cloneBoolPtr(summary.IsFastCharger)
+			}
 			if len(powers) > 0 && len(a.charge.powerSamples) == 0 {
 				a.charge.powerSamples = append([]float64(nil), powers...)
 				compactFloatSamples(&a.charge.powerSamples)
+			}
+			for _, pw := range powers {
+				if pw > a.charge.peakPowerKW {
+					a.charge.peakPowerKW = pw
+				}
 			}
 		}
 	}
@@ -546,14 +599,12 @@ func (a *Aggregator) RefreshUnitPriceFromDB() {
 	if a.provider == nil || a.configUnitPrice > 0 {
 		return
 	}
-	if price, err := a.provider.GetLastChargeUnitPrice(a.carID); err == nil && price != nil && *price > 0 {
-		a.mu.Lock()
-		a.dbUnitPrice = cloneFloatPtr(price)
-		cb := a.onDirty
-		a.mu.Unlock()
-		if cb != nil {
-			cb()
-		}
+	a.loadUnitPricesFromDB()
+	a.mu.RLock()
+	cb := a.onDirty
+	a.mu.RUnlock()
+	if cb != nil {
+		cb()
 	}
 }
 
@@ -569,6 +620,7 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 	now := a.nowFn()
 	changed := false
 	needAsyncAnchor := false
+	needAsyncChargeSync := false
 
 	switch key {
 	case "state":
@@ -589,7 +641,9 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 				}
 			}
 			if payload == "charging" {
-				a.ensureChargeActiveLocked(now)
+				if a.ensureChargeActiveLocked(now) {
+					needAsyncChargeSync = true
+				}
 			} else if a.charge.active && (payload == "online" || payload == "asleep" || payload == "suspended" || payload == "offline") {
 				if !strings.EqualFold(a.realtime.ChargingState, "Charging") {
 					a.finishChargeLocked(now)
@@ -711,16 +765,45 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 			changed = true
 		}
 		if strings.EqualFold(payload, "Charging") {
-			a.ensureChargeActiveLocked(now)
+			if a.ensureChargeActiveLocked(now) {
+				needAsyncChargeSync = true
+			}
 		} else if a.charge.active && (strings.EqualFold(payload, "Complete") || strings.EqualFold(payload, "Disconnected") || strings.EqualFold(payload, "Stopped")) {
 			a.finishChargeLocked(now)
 			changed = true
 		}
 
+	case "fast_charger_present":
+		if v, ok := parseOptionalBool(payload); ok {
+			a.charge.isFastCharger = v
+			changed = true
+		}
+
+	case "fast_charger_type":
+		if payload == "" || strings.EqualFold(payload, "null") || strings.EqualFold(payload, "none") || strings.EqualFold(payload, "<invalid>") {
+			if a.charge.fastChargerType != "" {
+				a.charge.fastChargerType = ""
+				changed = true
+			}
+		} else if a.charge.fastChargerType != payload {
+			a.charge.fastChargerType = payload
+			t := true
+			a.charge.isFastCharger = &t
+			changed = true
+		}
+
 	case "charger_power":
 		if v, ok := parseOptionalFloat(payload); ok {
+			if a.charge.active {
+				a.integrateChargePowerLocked(now)
+			}
 			a.charge.chargerPowerKW = v
 			if a.charge.active && v != nil {
+				a.charge.lastPowerKW = cloneFloatPtr(v)
+				a.charge.lastPowerAt = now
+				if *v > a.charge.peakPowerKW {
+					a.charge.peakPowerKW = *v
+				}
 				a.recordChargeSampleLocked(now, *v)
 			}
 			changed = true
@@ -831,6 +914,15 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 		}()
 	}
 
+	if needAsyncChargeSync && a.provider != nil {
+		go func() {
+			time.Sleep(2 * time.Second)
+			a.SyncLatestChargeFromDB()
+			time.Sleep(3 * time.Second)
+			a.SyncLatestChargeFromDB()
+		}()
+	}
+
 	if changed && cb != nil {
 		cb()
 	}
@@ -841,6 +933,13 @@ func (a *Aggregator) IsTripActive() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.trip.active
+}
+
+// IsChargeActive 返回当前是否处于充电中
+func (a *Aggregator) IsChargeActive() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.charge.active
 }
 
 // Snapshot 返回当前完整快照（实时计算时长、能耗与效率）
@@ -943,16 +1042,25 @@ func (a *Aggregator) finishTripLocked(now time.Time) {
 	}
 }
 
-func (a *Aggregator) ensureChargeActiveLocked(now time.Time) {
+func (a *Aggregator) ensureChargeActiveLocked(now time.Time) bool {
 	if a.charge.active {
-		return
+		return false
 	}
 	startSOC := a.currentSOCLocked()
 	startRange := a.currentRangeLocked()
+	var peakKW float64
+	if a.charge.chargerPowerKW != nil && *a.charge.chargerPowerKW > 0 {
+		peakKW = *a.charge.chargerPowerKW
+	}
 	a.charge = chargeRuntime{
 		active:          true,
 		startedAt:       now,
+		isFastCharger:   cloneBoolPtr(a.charge.isFastCharger),
+		fastChargerType: a.charge.fastChargerType,
 		chargerPowerKW:  cloneFloatPtr(a.charge.chargerPowerKW),
+		peakPowerKW:     peakKW,
+		lastPowerKW:     cloneFloatPtr(a.charge.chargerPowerKW),
+		lastPowerAt:     now,
 		chargerVoltageV: cloneFloatPtr(a.charge.chargerVoltageV),
 		chargerCurrentA: cloneFloatPtr(a.charge.chargerCurrentA),
 		chargerPhases:   cloneIntPtr(a.charge.chargerPhases),
@@ -961,12 +1069,14 @@ func (a *Aggregator) ensureChargeActiveLocked(now time.Time) {
 		startBatteryPct: cloneFloatPtr(startSOC),
 		startRangeKM:    cloneFloatPtr(startRange),
 	}
+	return true
 }
 
 func (a *Aggregator) finishChargeLocked(now time.Time) {
 	if !a.charge.active {
 		return
 	}
+	a.integrateChargePowerLocked(now)
 	a.charge.active = false
 	a.charge.endedAt = now
 	if soc := a.currentSOCLocked(); soc != nil {
@@ -975,6 +1085,24 @@ func (a *Aggregator) finishChargeLocked(now time.Time) {
 	if rng := a.currentRangeLocked(); rng != nil {
 		a.charge.endRangeKM = cloneFloatPtr(rng)
 	}
+}
+
+func (a *Aggregator) integrateChargePowerLocked(now time.Time) {
+	if !a.charge.active || a.charge.lastPowerKW == nil || a.charge.lastPowerAt.IsZero() {
+		return
+	}
+	dt := now.Sub(a.charge.lastPowerAt)
+	if dt <= 0 {
+		return
+	}
+	if dt > maxPowerIntegrateGap {
+		dt = maxPowerIntegrateGap
+	}
+	kw := *a.charge.lastPowerKW
+	if kw > 0 {
+		a.charge.energyUsedKWh += kw * (dt.Seconds() / 3600.0)
+	}
+	a.charge.lastPowerAt = now
 }
 
 func (a *Aggregator) recordChargeSampleLocked(now time.Time, kw float64) {
@@ -1138,6 +1266,166 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 	return td
 }
 
+func (a *Aggregator) detectFastChargerLocked() bool {
+	if a.charge.isFastCharger != nil {
+		return *a.charge.isFastCharger
+	}
+	if ft := strings.TrimSpace(a.charge.fastChargerType); ft != "" && !strings.EqualFold(ft, "<invalid>") && !strings.EqualFold(ft, "none") {
+		return true
+	}
+	if a.charge.chargerPhases != nil && *a.charge.chargerPhases == 0 {
+		return true
+	}
+	if a.charge.peakPowerKW >= 25 || (a.charge.chargerPowerKW != nil && *a.charge.chargerPowerKW >= 25) {
+		return true
+	}
+	// Tesla 直流快充时车载交流充电机被旁路，典型特征为电压 <= 5V 且电流为 0A
+	if a.charge.chargerPowerKW != nil && *a.charge.chargerPowerKW >= 3 &&
+		(a.charge.chargerVoltageV == nil || *a.charge.chargerVoltageV <= 5) &&
+		(a.charge.chargerCurrentA == nil || *a.charge.chargerCurrentA == 0) {
+		return true
+	}
+	return false
+}
+
+func (a *Aggregator) effectiveChargeUnitPriceLocked(isFast bool, fallback *float64) *float64 {
+	if a.charge.geofenceUnitPrice != nil && *a.charge.geofenceUnitPrice > 0 {
+		return cloneFloatPtr(a.charge.geofenceUnitPrice)
+	}
+	if a.configUnitPrice > 0 {
+		v := a.configUnitPrice
+		return &v
+	}
+	if isFast && a.dbDCUnitPrice != nil && *a.dbDCUnitPrice > 0 {
+		return cloneFloatPtr(a.dbDCUnitPrice)
+	}
+	if !isFast && a.dbACUnitPrice != nil && *a.dbACUnitPrice > 0 {
+		return cloneFloatPtr(a.dbACUnitPrice)
+	}
+	return cloneFloatPtr(fallback)
+}
+
+// dcChargeRelativeFactor 给出典型 Tesla 直流快充在不同 SOC 下的相对功率衰减包络（0..1）
+func dcChargeRelativeFactor(soc float64) float64 {
+	type knot struct{ s, f float64 }
+	knots := []knot{
+		{0, 1.00},
+		{45, 1.00},
+		{60, 0.78},
+		{75, 0.55},
+		{85, 0.36},
+		{90, 0.24},
+		{95, 0.14},
+		{100, 0.07},
+	}
+	if soc <= knots[0].s {
+		return knots[0].f
+	}
+	for i := 1; i < len(knots); i++ {
+		if soc <= knots[i].s {
+			span := knots[i].s - knots[i-1].s
+			k := (soc - knots[i-1].s) / span
+			return knots[i-1].f + (knots[i].f-knots[i-1].f)*k
+		}
+	}
+	return knots[len(knots)-1].f
+}
+
+// estimateRemainingChargeMinutesLocked 结合有效电池容量与分段降功率包络估算剩余充电分钟数
+func (a *Aggregator) estimateRemainingChargeMinutesLocked(isFast bool, chPowerKW float64, curSOC, limitSOC *float64) *int {
+	if !a.charge.active || chPowerKW < 1.0 || curSOC == nil || limitSOC == nil {
+		return nil
+	}
+	cur := *curSOC
+	lim := *limitSOC
+	if cur < 0 {
+		cur = 0
+	}
+	if lim > 100 {
+		lim = 100
+	}
+	if lim <= cur+0.2 {
+		zero := 0
+		return &zero
+	}
+
+	// 1. 估算当前车辆有效电池包容量（kWh）：先验容量与本次已充反推容量平滑融合
+	priorKWh := 62.0
+	if cur >= 10 {
+		if rng := a.currentRangeLocked(); rng != nil && *rng > 10 {
+			ratedWhKM := 135.0
+			if a.ratedConsumptionWhKM != nil && *a.ratedConsumptionWhKM > 80 {
+				ratedWhKM = *a.ratedConsumptionWhKM
+			}
+			est := (*rng / (cur / 100.0)) * ratedWhKM / 1000.0
+			if est >= 45 && est <= 115 {
+				priorKWh = est
+			}
+		}
+	}
+	packKWh := priorKWh
+	if a.charge.startBatteryPct != nil {
+		deltaSOC := cur - *a.charge.startBatteryPct
+		if deltaSOC >= 5 && a.charge.energyAddedKWh >= 1.5 {
+			obs := a.charge.energyAddedKWh / (deltaSOC / 100.0)
+			if obs < 45 {
+				obs = 45
+			} else if obs > 115 {
+				obs = 115
+			}
+			w := math.Min(1.0, deltaSOC/20.0)
+			packKWh = w*obs + (1.0-w)*priorKWh
+		}
+	}
+
+	// 2. 以 1% SOC 为步长沿衰减功率曲线积分
+	pCap := chPowerKW
+	if a.charge.peakPowerKW > pCap {
+		pCap = a.charge.peakPowerKW
+	}
+	curFactor := dcChargeRelativeFactor(cur)
+	pScale := pCap
+	if curFactor > 0.05 {
+		pScale = chPowerKW / curFactor
+	}
+
+	var totalHours float64
+	for s := cur; s < lim; {
+		next := math.Min(lim, math.Floor(s)+1.0)
+		if next <= s {
+			next = math.Min(lim, s+1.0)
+		}
+		mid := (s + next) / 2.0
+		stepKWh := packKWh * ((next - s) / 100.0)
+		var pKW float64
+		if !isFast {
+			pKW = chPowerKW
+			if mid > 95 {
+				pKW = chPowerKW * (1.0 - 0.45*((mid-95.0)/5.0))
+			}
+			if pKW < 1.0 {
+				pKW = 1.0
+			}
+		} else {
+			pKW = math.Min(pCap, pScale*dcChargeRelativeFactor(mid))
+			if pKW < 4.0 {
+				pKW = 4.0
+			}
+		}
+		totalHours += stepKWh / pKW
+		s = next
+	}
+
+	mins := int(math.Round(totalHours * 60.0))
+	if lim >= 99 && cur < 99 {
+		mins += 2
+	}
+	if mins < 1 {
+		mins = 1
+	}
+	return &mins
+}
+
 func (a *Aggregator) buildChargingSnapshotLocked(now time.Time, unitPrice *float64) *ChargingData {
 	if a.charge.startedAt.IsZero() && !a.charge.active {
 		return nil
@@ -1160,22 +1448,72 @@ func (a *Aggregator) buildChargingSnapshotLocked(now time.Time, unitPrice *float
 		endRange = a.charge.endRangeKM
 	}
 
+	// 计算包含待积分时间片的桩表估算耗电量（不修改底层状态）
+	energyUsed := a.charge.energyUsedKWh
+	if a.charge.active && a.charge.lastPowerKW != nil && !a.charge.lastPowerAt.IsZero() {
+		dt := now.Sub(a.charge.lastPowerAt)
+		if dt > 0 {
+			if dt > maxPowerIntegrateGap {
+				dt = maxPowerIntegrateGap
+			}
+			if *a.charge.lastPowerKW > 0 {
+				energyUsed += (*a.charge.lastPowerKW) * (dt.Seconds() / 3600.0)
+			}
+		}
+	}
+	if a.charge.energyAddedKWh > energyUsed {
+		energyUsed = a.charge.energyAddedKWh
+	}
+
+	isFast := a.detectFastChargerLocked()
+	chargeUnitPrice := a.effectiveChargeUnitPriceLocked(isFast, unitPrice)
+
+	var batteryPowerKW *float64
+	var efficiencyPct *float64
+	var estTimeMin *int
+	if a.charge.active {
+		if a.realtime.PowerKW != nil && *a.realtime.PowerKW < -0.5 {
+			bp := roundTo(-(*a.realtime.PowerKW), 1)
+			batteryPowerKW = &bp
+			if a.charge.chargerPowerKW != nil && *a.charge.chargerPowerKW >= 1.0 {
+				eff := (-(*a.realtime.PowerKW) / (*a.charge.chargerPowerKW)) * 100.0
+				if eff > 100.0 {
+					eff = 100.0
+				}
+				if eff > 0 {
+					ev := roundTo(eff, 1)
+					efficiencyPct = &ev
+				}
+			}
+		}
+		if a.charge.chargerPowerKW != nil && *a.charge.chargerPowerKW >= 1.0 {
+			estTimeMin = a.estimateRemainingChargeMinutesLocked(isFast, *a.charge.chargerPowerKW, endSOC, a.charge.chargeLimitPct)
+		}
+	}
+
 	cd := &ChargingData{
-		Active:          a.charge.active,
-		ChargeID:        a.charge.chargeID,
-		StartedAtMs:     a.charge.startedAt.UnixMilli(),
-		DurationSec:     durationSec,
-		ChargerPowerKW:  cloneFloatPtr(a.charge.chargerPowerKW),
-		ChargerVoltageV: cloneFloatPtr(a.charge.chargerVoltageV),
-		ChargerCurrentA: cloneFloatPtr(a.charge.chargerCurrentA),
-		ChargerPhases:   cloneIntPtr(a.charge.chargerPhases),
-		EnergyAddedKWh:  roundTo(a.charge.energyAddedKWh, 2),
-		StartBatteryPct: cloneFloatPtr(a.charge.startBatteryPct),
-		EndBatteryPct:   cloneFloatPtr(endSOC),
-		ChargeLimitPct:  cloneFloatPtr(a.charge.chargeLimitPct),
-		StartRangeKM:    cloneFloatPtr(a.charge.startRangeKM),
-		EndRangeKM:      cloneFloatPtr(endRange),
-		TimeToFullMin:   cloneIntPtr(a.charge.timeToFullMin),
+		Active:              a.charge.active,
+		ChargeID:            a.charge.chargeID,
+		StartedAtMs:         a.charge.startedAt.UnixMilli(),
+		DurationSec:         durationSec,
+		IsFastCharger:       &isFast,
+		FastChargerType:     a.charge.fastChargerType,
+		ChargerPowerKW:      cloneFloatPtr(a.charge.chargerPowerKW),
+		BatteryPowerKW:      batteryPowerKW,
+		ChargeEfficiencyPct: efficiencyPct,
+		ChargerVoltageV:     cloneFloatPtr(a.charge.chargerVoltageV),
+		ChargerCurrentA:     cloneFloatPtr(a.charge.chargerCurrentA),
+		ChargerPhases:       cloneIntPtr(a.charge.chargerPhases),
+		EnergyAddedKWh:      roundTo(a.charge.energyAddedKWh, 2),
+		EnergyUsedKWh:       roundTo(energyUsed, 2),
+		StartBatteryPct:     cloneFloatPtr(a.charge.startBatteryPct),
+		EndBatteryPct:       cloneFloatPtr(endSOC),
+		ChargeLimitPct:      cloneFloatPtr(a.charge.chargeLimitPct),
+		StartRangeKM:        cloneFloatPtr(a.charge.startRangeKM),
+		EndRangeKM:          cloneFloatPtr(endRange),
+		TimeToFullMin:       cloneIntPtr(a.charge.timeToFullMin),
+		EstTimeToFullMin:    estTimeMin,
+		ChargeUnitPrice:     cloneFloatPtr(chargeUnitPrice),
 	}
 	if !a.charge.endedAt.IsZero() {
 		cd.EndedAtMs = a.charge.endedAt.UnixMilli()
@@ -1183,8 +1521,8 @@ func (a *Aggregator) buildChargingSnapshotLocked(now time.Time, unitPrice *float
 	if a.charge.dbCost != nil && *a.charge.dbCost > 0 {
 		c := roundTo(*a.charge.dbCost, 2)
 		cd.EstimatedCost = &c
-	} else if unitPrice != nil && *unitPrice > 0 && a.charge.energyAddedKWh > 0 {
-		c := roundTo(a.charge.energyAddedKWh*(*unitPrice), 2)
+	} else if chargeUnitPrice != nil && *chargeUnitPrice > 0 && energyUsed > 0 {
+		c := roundTo(energyUsed*(*chargeUnitPrice), 2)
 		cd.EstimatedCost = &c
 	}
 	if len(a.charge.powerSamples) > 0 {

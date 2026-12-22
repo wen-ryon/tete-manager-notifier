@@ -276,8 +276,8 @@ func (s *Server) broadcastLoop() {
 			dirty = false
 			s.broadcastSnapshot()
 		case <-durationTicker.C:
-			// 行驶中每秒推送一次，保证车机端行程时长秒级跳动
-			if s.aggregator.IsTripActive() {
+			// 行驶中或充电中每秒推送一次，保证车机端行程/已充时长秒级跳动
+			if s.aggregator.IsTripActive() || s.aggregator.IsChargeActive() {
 				dirty = false
 				s.broadcastSnapshot()
 			}
