@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '测试镜像标签（默认 test，不覆盖 latest）'
+        required: false
+        default: 'test'
 
 permissions:
   contents: read
@@ -16,9 +22,32 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Get Version
-        id: get_version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+      - name: Compute Docker Tags
+        id: meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-test}"
+            {
+              echo "tags<<EOF"
+              echo "${DOCKERHUB_USERNAME}/tete-notifier:${TAG}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            {
+              echo "tags<<EOF"
+              echo "${DOCKERHUB_USERNAME}/tete-notifier:${VERSION}"
+              if [[ "$VERSION" == *"-"* ]]; then
+                echo "${DOCKERHUB_USERNAME}/tete-notifier:test"
+              else
+                echo "${DOCKERHUB_USERNAME}/tete-notifier:latest"
+              fi
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -39,6 +68,4 @@ jobs:
           file: ./Dockerfile
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/tete-notifier:${{ steps.get_version.outputs.VERSION }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/tete-notifier:latest
+          tags: ${{ steps.meta.outputs.tags }}

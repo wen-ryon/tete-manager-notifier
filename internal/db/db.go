@@ -60,6 +60,29 @@ func GetCarName(carID int) (string, error) {
 	return car.Name, nil
 }
 
+// GetCarEfficiencyWhKM 从 TeslaMate cars 表读取该车型的基准能耗（Wh/km）
+func GetCarEfficiencyWhKM(carID int) (*float64, error) {
+	if DB == nil {
+		return nil, nil
+	}
+	type effRow struct {
+		Efficiency *float64 `gorm:"column:efficiency"`
+	}
+	var row effRow
+	err := DB.Table("cars").Select("efficiency").Where("id = ?", carID).Limit(1).Take(&row).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if row.Efficiency == nil || *row.Efficiency <= 0 {
+		return nil, nil
+	}
+	whPerKM := *row.Efficiency * 1000.0
+	return &whPerKM, nil
+}
+
 type DriveWithSOC struct {
 	models.Drive
 	StartSOC float64 `gorm:"column:start_soc"`
@@ -114,4 +137,223 @@ func GetLatestCharge(carID int) (*models.Charge, error) {
 	charge.ChargerPower = result.ChargerPower
 
 	return charge, nil
+}
+
+// ActiveDriveAnchor 表示 TeslaMate 数据库中正在进行的行程起点信息
+type ActiveDriveAnchor struct {
+	DriveID         uint       `gorm:"column:id"`
+	StartDate       time.Time  `gorm:"column:start_date"`
+	StartOdometerKM *float64   `gorm:"column:start_km"`
+	StartIdealKM    *float64   `gorm:"column:start_ideal_range_km"`
+	StartRatedKM    *float64   `gorm:"column:start_rated_range_km"`
+	StartSOC        *float64   `gorm:"column:start_soc"`
+	MaxSpeedKMH     *float64   `gorm:"column:max_speed"`
+}
+
+// GetActiveDriveAnchor 查询当前尚未结束的行程（end_date IS NULL），用于在服务重启或中途上线时对齐行程起点
+func GetActiveDriveAnchor(carID int) (*ActiveDriveAnchor, error) {
+	if DB == nil {
+		return nil, nil
+	}
+
+	var anchor ActiveDriveAnchor
+	err := DB.Table("drives d").
+		Select(`d.id,
+				d.start_date,
+				COALESCE(d.start_km, start_pos.odometer, first_pos.odometer) AS start_km,
+				COALESCE(d.start_ideal_range_km, start_pos.ideal_battery_range_km, first_pos.ideal_battery_range_km) AS start_ideal_range_km,
+				COALESCE(d.start_rated_range_km, start_pos.rated_battery_range_km, first_pos.rated_battery_range_km) AS start_rated_range_km,
+				COALESCE(start_pos.usable_battery_level, start_pos.battery_level, first_pos.usable_battery_level, first_pos.battery_level) AS start_soc,
+				(SELECT MAX(p.speed) FROM positions p WHERE p.drive_id = d.id) AS max_speed`).
+		Joins("LEFT JOIN positions start_pos ON d.start_position_id = start_pos.id").
+		Joins(`LEFT JOIN LATERAL (
+				SELECT p.odometer, p.ideal_battery_range_km, p.rated_battery_range_km, p.usable_battery_level, p.battery_level
+				FROM positions p
+				WHERE p.drive_id = d.id
+				ORDER BY p.date ASC
+				LIMIT 1
+			) first_pos ON true`).
+		Where("d.car_id = ? AND d.end_date IS NULL", carID).
+		Order("d.id DESC").
+		Limit(1).
+		Take(&anchor).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &anchor, nil
+}
+
+// DriveTrendSample 表示某次行程在数据库中的单条速度与功率采样点
+type DriveTrendSample struct {
+	Date     time.Time `gorm:"column:date"`
+	SpeedKMH float64   `gorm:"column:speed"`
+	PowerKW  float64   `gorm:"column:power"`
+}
+
+// GetDriveTrendSamples 查询指定行程的历史速度与功率点，用于中途上线、重启补全或回放上次行程曲线
+func GetDriveTrendSamples(driveID uint) ([]DriveTrendSample, error) {
+	if DB == nil || driveID == 0 {
+		return nil, nil
+	}
+
+	var rows []DriveTrendSample
+	err := DB.Table("positions").
+		Select("date, COALESCE(speed, 0) AS speed, COALESCE(power, 0) AS power").
+		Where("drive_id = ?", driveID).
+		Order("date ASC").
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// CompletedDriveSummary 表示最近一次已结束行程的完整摘要，用于在未发车前展示上次行程
+type CompletedDriveSummary struct {
+	DriveID         uint       `gorm:"column:id"`
+	StartDate       time.Time  `gorm:"column:start_date"`
+	EndDate         time.Time  `gorm:"column:end_date"`
+	DistanceKM      float64    `gorm:"column:distance"`
+	StartOdometerKM *float64   `gorm:"column:start_km"`
+	EndOdometerKM   *float64   `gorm:"column:end_km"`
+	StartIdealKM    *float64   `gorm:"column:start_ideal_range_km"`
+	EndIdealKM      *float64   `gorm:"column:end_ideal_range_km"`
+	StartRatedKM    *float64   `gorm:"column:start_rated_range_km"`
+	EndRatedKM      *float64   `gorm:"column:end_rated_range_km"`
+	StartSOC        *float64   `gorm:"column:start_soc"`
+	EndSOC          *float64   `gorm:"column:end_soc"`
+	MaxSpeedKMH     *float64   `gorm:"column:max_speed"`
+}
+
+// GetLastCompletedDrive 查询最近一次已结束的有效行程
+func GetLastCompletedDrive(carID int) (*CompletedDriveSummary, error) {
+	if DB == nil {
+		return nil, nil
+	}
+
+	var row CompletedDriveSummary
+	err := DB.Table("drives d").
+		Select(`d.id,
+				d.start_date,
+				d.end_date,
+				COALESCE(d.distance, 0) AS distance,
+				COALESCE(d.start_km, start_pos.odometer) AS start_km,
+				COALESCE(d.end_km, end_pos.odometer) AS end_km,
+				d.start_ideal_range_km,
+				d.end_ideal_range_km,
+				d.start_rated_range_km,
+				d.end_rated_range_km,
+				COALESCE(start_pos.usable_battery_level, start_pos.battery_level) AS start_soc,
+				COALESCE(end_pos.usable_battery_level, end_pos.battery_level) AS end_soc,
+				COALESCE(d.speed_max, (SELECT MAX(p.speed) FROM positions p WHERE p.drive_id = d.id)) AS max_speed`).
+		Joins("LEFT JOIN positions start_pos ON d.start_position_id = start_pos.id").
+		Joins("LEFT JOIN positions end_pos ON d.end_position_id = end_pos.id").
+		Where("d.car_id = ? AND d.end_date IS NOT NULL", carID).
+		Order("d.id DESC").
+		Limit(1).
+		Take(&row).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+// ChargeProcessSummary 表示最近一次（正在进行或已结束的）充电过程摘要
+type ChargeProcessSummary struct {
+	ChargeID        uint       `gorm:"column:id"`
+	StartDate       time.Time  `gorm:"column:start_date"`
+	EndDate         *time.Time `gorm:"column:end_date"`
+	EnergyAddedKWh  float64    `gorm:"column:charge_energy_added"`
+	StartBatteryPct *float64   `gorm:"column:start_battery_level"`
+	EndBatteryPct   *float64   `gorm:"column:end_battery_level"`
+	StartIdealKM    *float64   `gorm:"column:start_ideal_range_km"`
+	EndIdealKM      *float64   `gorm:"column:end_ideal_range_km"`
+	StartRatedKM    *float64   `gorm:"column:start_rated_range_km"`
+	EndRatedKM      *float64   `gorm:"column:end_rated_range_km"`
+	Cost            *float64   `gorm:"column:cost"`
+}
+
+// GetLatestChargeSummary 查询最近一次充电记录（优先返回进行中的，否则返回最近已结束的）
+func GetLatestChargeSummary(carID int) (*ChargeProcessSummary, error) {
+	if DB == nil {
+		return nil, nil
+	}
+
+	var row ChargeProcessSummary
+	err := DB.Table("charging_processes").
+		Select(`id,
+				start_date,
+				end_date,
+				COALESCE(charge_energy_added, 0) AS charge_energy_added,
+				start_battery_level,
+				end_battery_level,
+				start_ideal_range_km,
+				end_ideal_range_km,
+				start_rated_range_km,
+				end_rated_range_km,
+				cost`).
+		Where("car_id = ?", carID).
+		Order("id DESC").
+		Limit(1).
+		Take(&row).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+// GetChargePowerSeries 查询指定充电过程的历史功率曲线（kW）
+func GetChargePowerSeries(chargeID uint) ([]float64, error) {
+	if DB == nil || chargeID == 0 {
+		return nil, nil
+	}
+	var powers []float64
+	err := DB.Table("charges").
+		Select("COALESCE(charger_power, 0)").
+		Where("charging_process_id = ?", chargeID).
+		Order("date ASC").
+		Pluck("COALESCE(charger_power, 0)", &powers).Error
+	if err != nil {
+		return nil, err
+	}
+	return powers, nil
+}
+
+// GetLastChargeUnitPrice 从最近一次已结束且记录了费用的充电中计算单价（元/kWh）
+func GetLastChargeUnitPrice(carID int) (*float64, error) {
+	if DB == nil {
+		return nil, nil
+	}
+
+	type priceRow struct {
+		Cost              *float64 `gorm:"column:cost"`
+		ChargeEnergyAdded float64  `gorm:"column:charge_energy_added"`
+	}
+	var row priceRow
+	err := DB.Table("charging_processes").
+		Select("cost, charge_energy_added").
+		Where("car_id = ? AND end_date IS NOT NULL AND cost IS NOT NULL AND cost > 0 AND charge_energy_added > 0", carID).
+		Order("id DESC").
+		Limit(1).
+		Take(&row).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if row.Cost == nil || row.ChargeEnergyAdded <= 0 {
+		return nil, nil
+	}
+	unitPrice := *row.Cost / row.ChargeEnergyAdded
+	return &unitPrice, nil
 }
