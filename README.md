@@ -5,12 +5,22 @@
 1. **特特管家推送通知**：在行程结束、充电开始、充电结束时，自动推送格式化通知到「特特管家」iOS App。
 2. **实时遥测仪表盘服务**（v1.1.0 新增，默认关闭）：提供带 Bearer Token 鉴权的 HTTP 快照与 WebSocket 实时推送接口，支持行驶中实时能耗/功率/趋势曲线、充电状态及发车前上次行程回显，可直接接入 RyPlay CarPlay 仪表盘或其他第三方前端。
 
-## 通知样式
+## 效果展示
 
-### 通知截图 1
+### 实时遥测仪表盘（接入示例：RyPlay CarPlay 仪表盘）
+
+#### 上下停靠布局 · 夜间主题
+![上下停靠实时仪表盘（夜间主题）](./images/dashboard-bottom-dark.png)
+
+#### 左右侧栏布局 · 日间主题
+<img src="./images/dashboard-side-light.png" width="280" alt="左右侧栏实时仪表盘（日间主题）" />
+
+### 特特管家推送通知
+
+#### 通知截图 1
 ![通知截图1](./images/notification1.jpg)
 
-### 通知截图 2
+#### 通知截图 2
 ![通知截图2](./images/notification2.jpg)
 
 ## 功能特性
