@@ -16,6 +16,7 @@ services:
       # - TELEMETRY_LISTEN_ADDR=:8080
       # - TELEMETRY_TOKEN=请替换为高强度随机密钥
       # - TELEMETRY_PUSH_INTERVAL_MS=250
+      # - TELEMETRY_UNIT_PRICE=0 # 可选：自定义电价（元/kWh）；0表示自动取上次充电平均单价
     # ports:
     #   - "127.0.0.1:8080:8080" # 建议通过反向代理提供 HTTPS/WSS
     depends_on:
